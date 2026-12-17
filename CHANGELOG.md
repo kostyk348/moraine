@@ -1,42 +1,43 @@
 # Changelog
 
-## 0.3.0 — 2026-12-17 (WP1: GPU wgpu compute + RU/EN)
+## 0.4.0 — 2026-12-17 (WP2: сцены *.moraine.json v1; WP3-ядро: DTE → 16-бит карта высот)
 
 ### Добавлено
-- Крейт **`gpu/` (`moraine-gpu`)**: `WgpuBackend` (реализует `moraine::backend::RenderBackend`:
-  name "GPU", status **Ready**); **wgpu 30 compute**, WGSL-порт `render.rs` (`gpu/src/shader.wgsl`):
-  тот же fBm-рельеф, 2-уровневый DDA, точное квадратное пересечение ячейки, небо+облака, вода
-  (Fresnel/отражение, итеративная композиция слоёв `A+B·L` вместо рекурсии — WGSL её запрещает),
-  тени, туман, ACES, тот же джиттер-хэш. Хост: uniform 14×vec4, storage-буферы
-  heights/bmax/spheres/out, readback через `map_async`.
-- CLI `moraine-gpu`: `--mode compare|cpu|gpu|kinds`; `compare` печатает метрики и возвращает 0/1 по
-  критерию «средняя ≤ 2/255 и ≥ 99 % пикселей ≤ 2/255»; `kinds` — сверка карты «какая поверхность»
-  CPU vs GPU (`classify_cpu` в lib).
-- GUI: рабочий переключатель **CPU | GPU** (сегменты в футере), **EN ↔ RU** (чип и словарь `tr()` из 27 строк),
-  фоновый прогрев wgpu через 1.5 с после старта, флаги `moraine-ui --gpu`, `--ru`, `--help`.
-  Подпись GPU-кадра: `960×540 · 8 SPP · 0.12 s · GPU`.
-- `scripts/check_shot.py` (уже был) + скриншоты `docs/ui-gpu.png`, `docs/ui-ru.png`.
-
-### Исправлено
-- **CPU-пересечение рельефа переведено на f32** (`src/terrain.rs`): одна численная дорога с GPU.
-  f64-DDA на CPU против f32 на GPU «перекидывал» дальние лучи в соседнюю ячейку (6.6/255 расхождения).
-- Шейдер: `seed = bitcast<u32>(U.frame.w)` → `u32(U.frame.w)` (биты float 7.0 вместо числа 7 давали
-  другой джиттер и расхождение кадров).
-- Шейдер переписан компактно: три рекурсивные копии трассировки → итеративная композиция воды;
-  компиляция драйвером 46 с вместо ~100 с (остаётся 21–46 с на процесс — К10).
+- **`src/scene_doc.rs`** — свой формат сцены `*.moraine.json` v1 без зависимостей:
+  мини-JSON (парсер с позициями ошибок, писатель с экранированием, BOM/UTF-8), строгая схема
+  (`version, name, camera{pos,target,fov_y_deg}, sky{...}, terrain{seed,n,sea_level,water}, boulders[...]`),
+  `SceneDoc::{from_params, to_json, from_json, build(aspect)}`, неизвестные поля и дубликаты — ошибка.
+- CLI: `--scene PATH` (камера + параметры + примитивы), `--save-scene PATH`, `--dte-terrain`;
+  явные флаги накладываются поверх сцены. Ошибки сцены — exit 2 с путём (`--scene nope` / `version 9`).
+- **`src/dte.rs`** — ядро Deep Texture Editor: `DteGraph` (ацикличен: ссылки только назад, ≤64 узлов,
+  глубина ≤32), 5 типов узлов (`Noise` fBm/ridged, `Ramp`, `Blend`, `Warp`, `Const`), 7 режимов смешения
+  (`mix, mul, add, screen, diff, max, min`), канонический граф `ridged_field(seed)`,
+  `heightfield(g, out, n, size, h_min, h_max)` — 16-битная карта (q = round(v·65535)) с регенерацией
+  в любом разрешении. `SceneParams.terrain_dte: Option<DteGraph>`; `Scene::{build_with_boulders, build}`,
+  `SceneParams::default_boulders()`.
+- GUI: строка **SAVE SCENE / СОХРАНИТЬ СЦЕНУ → scenes/study-NN.moraine.json** в рейке (клик пишет сцену);
+  старт читает `scenes/start.moraine.json`, если лежит рядом.
+- Фикстуры: `scenes/study-07.moraine.json`, `scenes/start.moraine.json`; кадр `out/dte-640.png`.
+- Тесты: +6 DTE + 7 JSON-сцены → **31/31**.
 
 ### Проверено
-- `moraine-gpu --mode compare`: PASS на 160×90×1 (mean 0.002, 99.993 % ≤2, max 5),
-  640×360×8 (CPU 2259 мс → GPU 76.6 мс, 29.5×, mean 0.004, 99.977 % ≤2, max 24),
-  960×540×8 (CPU 10668 мс → GPU 186.0 мс, 57.4×, mean 0.004, 99.978 % ≤2, max 54).
-- `--mode kinds`: 14400/14400 пикселей совпали.
-- `cargo test -p moraine`: 18/18; `cargo test -p moraine-gpu --lib`: 1/1.
-- GUI `--gpu`: кадр `out/study-07-960x540spp8.png` записан через 24 с после старта; `docs/ui-gpu.png`
-  (vision: `GRID 192² · HALF-FLOAT · GPU`, GPU подсвечен, подпись `… · 0.12 s · GPU`).
-- GUI `--ru`: `docs/ui-ru.png` — раскладка полностью русская (`ЭТЮД 07`, `СОЛНЦЕ/ВОЗДУХ/ЗЕМЛЯ`, `РЕНДЕР`,
-  `СОХРАНИТЬ PNG`, `РАССВЕТ/ПОЛДЕНЬ/ЗАКАТ/ШТОРМ`, `БЭКЕНД`).
-- Не проверено: клик мышью по сегментам/чипу (переключение проверено флагами старта), кэш шейдера
-  между процессами, Linux.
+- `moraine --scene scenes/study-07.moraine.json` → кадр **байт-в-байт** равен дефолтному (`cmp` OK).
+- Round-trip `--save-scene` (seed 42) → перечитывается; 13 кейсов ошибок схемы.
+- DTE: 64² vs 256² — 65×65 общих вершин равны точно; значения на сетке q/65535 (тест).
+- `--dte-terrain --seed 7`: max_h 139.4, рендер 640×360×8 = 1697.0 мс; кадр mean 102.2 / std 51.2,
+  70.0 % сэмплов отличаются от встроенного рельефа.
+- CLI 640×360×8: 914.8 мс (2.99 Mray/s).
+
+### Не проверено
+- Клик по SAVE SCENE мышью (код/скриншот `docs/ui-v04.png`), DTE в JSON (v1 намеренно без него — WP4),
+  GPU с DTE-рельефом, DTE на 4096², Linux.
+
+## 0.3.0 — 2026-12-17 (WP1: GPU wgpu compute + RU/EN)
+- Крейт `gpu/` (`moraine-gpu`): wgpu 30 compute, WGSL-порт `render.rs`, `--mode compare|cpu|gpu|kinds`;
+  приёмка CPU↔GPU: mean 0.004/255, 99.977 % ≤2 (640×360×8), 29.5×; 960×540×8 — 57.4×, 99.978 %.
+- GUI: переключатели CPU|GPU и EN↔RU, фоновый прогрев wgpu, флаги `--gpu`, `--ru`.
+- Исправлено: CPU-DDA переведён на f32 (общая численная дорога с GPU); `seed = u32(...)` вместо bitcast в шейдере.
+- Репозиторий опубликован: https://github.com/kostyk348/moraine (public, AGPL-3.0, LICENSE).
 
 ## 0.2.0 — 2026-12-17
 - Ответы владельца: чёрный ящик; полноценная замена; GUI egui «арт-проект»; AGPL-3.0; `.bry` не надо; CPU+GPU.

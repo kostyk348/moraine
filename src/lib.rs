@@ -15,10 +15,12 @@
 
 pub mod backend;
 pub mod camera;
+pub mod dte;
 pub mod image;
 pub mod math;
 pub mod noise;
 pub mod render;
 pub mod scene;
+pub mod scene_doc;
 pub mod sky;
 pub mod terrain;

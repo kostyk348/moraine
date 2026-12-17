@@ -1,34 +1,41 @@
-//! moraine — CLI-обёртка над библиотекой (бэкенд CPU или GPU).
-//! UI: отдельный бинарник `moraine-ui` (крейт ui/, egui).
+//! moraine — CLI (v0.4): сцены `*.moraine.json` (WP2), DTE-рельеф (WP3), бэкенды CPU/GPU.
+//!
+//! Порядок: `--scene` загружает документ (камера + параметры + примитивы), затем
+//! явные флаги (`--seed`, `--terrain`, `--fog`, `--exposure`, `--dry`, `--dte-terrain`)
+//! накладываются поверх. `--save-scene` пишет текущий документ.
 
 use std::time::Instant;
 
 use moraine::backend;
-use moraine::camera::Camera;
+use moraine::dte;
 use moraine::image;
-use moraine::math::V3;
 use moraine::render::RenderConfig;
 use moraine::scene::SceneParams;
+use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.2.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.4.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
-           --out PATH      выходной файл: .png (по умолчанию frame.png) или .ppm\n\
-           --w N --h N     разрешение кадра (640x360)\n\
-           --spp N         семплов на пиксель (8)\n\
-           --terrain N     сетка террейна N×N ячеек, 8..4096 (192)\n\
-           --seed N        зерно процедурного рельефа и шума сэмплов (7)\n\
-           --backend NAME  cpu (по умолчанию) или gpu (веха M1, пока Err)\n\
-           --fog X         плотность тумана, 0 отключает (0.00030)\n\
-           --exposure X    экспозиция до тонмаппинга (1.0)\n\
-           --threads N     потоков рендера (по числу ядер)\n\
-           --dry           отключить воду\n\
-           --help          эта справка\n\
+           --out PATH         выходной файл: .png (по умолчанию frame.png) или .ppm\n\
+           --w N --h N        разрешение кадра (640x360)\n\
+           --spp N            семплов на пиксель (8)\n\
+           --scene PATH       загрузить сцену *.moraine.json (формат v1: камера, небо, рельеф, валуны)\n\
+           --save-scene PATH  сохранить текущую сцену в *.moraine.json (после применения флагов)\n\
+           --dte-terrain      рельеф из DTE-графа (WP3: 16-битная карта высот, канонический RIDGED FIELD)\n\
+           --terrain N        сетка террейна N×N ячеек, 8..4096 (192)\n\
+           --seed N           зерно процедурного рельефа и шума сэмплов (7)\n\
+           --backend NAME     cpu (по умолчанию) или gpu (wgpu compute, WP1)\n\
+           --fog X            плотность тумана, 0 отключает (0.00030)\n\
+           --exposure X       экспозиция до тонмаппинга (1.0)\n\
+           --threads N        потоков рендера CPU (по числу ядер)\n\
+           --dry              отключить воду\n\
+           --help             эта справка\n\
          \n\
-         Оценка: кадр O(W·H·spp·лучей_на_сэмпл), пересечение рельефа — AABB O(1) +\n\
-         блочный DDA O(блоков вдоль луча) + точное квадратное уравнение в ячейке."
+         Схема сцены v1: version, name, camera{{pos,target,fov_y_deg}},\n\
+         sky{{sun_az_deg,sun_el_deg,cloud_cover,fog,ambient,exposure}},\n\
+         terrain{{seed,n,sea_level,water}}, boulders[{{c,r,albedo}}]."
     );
 }
 
@@ -42,11 +49,19 @@ fn main() {
     let mut w = 640usize;
     let mut h = 360usize;
     let mut spp = 8u32;
-    let mut params = SceneParams::default();
     let mut backend_name = String::from("cpu");
     let mut threads = std::thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(4);
+    let mut scene_path: Option<String> = None;
+    let mut save_scene: Option<String> = None;
+    // явные переопределения поверх сцены
+    let mut ov_seed: Option<u32> = None;
+    let mut ov_terrain: Option<usize> = None;
+    let mut ov_fog: Option<f32> = None;
+    let mut ov_exposure: Option<f32> = None;
+    let mut ov_dry = false;
+    let mut ov_dte = false;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
@@ -54,42 +69,52 @@ fn main() {
         let a = args[i].as_str();
         let needs_value = matches!(
             a,
-            "--out" | "--w" | "--h" | "--spp" | "--terrain" | "--seed" | "--fog" | "--exposure" | "--threads" | "--backend"
+            "--out"
+                | "--w"
+                | "--h"
+                | "--spp"
+                | "--terrain"
+                | "--seed"
+                | "--fog"
+                | "--exposure"
+                | "--threads"
+                | "--backend"
+                | "--scene"
+                | "--save-scene"
         );
         if needs_value {
             let Some(v) = args.get(i + 1) else {
-                eprintln!("{a}: нужно значение");
-                std::process::exit(2);
+                die(&format!("{a}: нужно значение"));
             };
             match a {
                 "--out" => out = v.clone(),
                 "--w" => w = v.parse().unwrap_or_else(|_| die(&format!("--w: не число: {v}"))),
                 "--h" => h = v.parse().unwrap_or_else(|_| die(&format!("--h: не число: {v}"))),
-                "--spp" => {
-                    spp = v.parse().unwrap_or_else(|_| die(&format!("--spp: не число: {v}")));
-                    spp = spp.max(1);
-                }
+                "--spp" => spp = v.parse::<u32>().unwrap_or_else(|_| die(&format!("--spp: не число: {v}"))).max(1),
                 "--terrain" => {
                     let n: usize = v.parse().unwrap_or_else(|_| die(&format!("--terrain: не число: {v}")));
-                    params.terrain_n = n.clamp(8, 4096);
+                    ov_terrain = Some(n.clamp(8, 4096));
                 }
-                "--seed" => params.seed = v.parse().unwrap_or_else(|_| die(&format!("--seed: не число: {v}"))),
-                "--fog" => params.fog = v.parse().unwrap_or_else(|_| die(&format!("--fog: не число: {v}"))),
+                "--seed" => ov_seed = Some(v.parse().unwrap_or_else(|_| die(&format!("--seed: не число: {v}")))),
+                "--fog" => ov_fog = Some(v.parse().unwrap_or_else(|_| die(&format!("--fog: не число: {v}")))),
                 "--exposure" => {
-                    params.exposure = v.parse().unwrap_or_else(|_| die(&format!("--exposure: не число: {v}")))
+                    ov_exposure = Some(v.parse().unwrap_or_else(|_| die(&format!("--exposure: не число: {v}"))));
                 }
                 "--threads" => {
-                    threads = v.parse().unwrap_or_else(|_| die(&format!("--threads: не число: {v}")));
-                    threads = threads.max(1);
+                    let n: usize = v.parse().unwrap_or_else(|_| die(&format!("--threads: не число: {v}")));
+                    threads = n.max(1);
                 }
                 "--backend" => backend_name = v.clone(),
+                "--scene" => scene_path = Some(v.clone()),
+                "--save-scene" => save_scene = Some(v.clone()),
                 _ => unreachable!(),
             }
             i += 2;
             continue;
         }
         match a {
-            "--dry" => params.water = false,
+            "--dry" => ov_dry = true,
+            "--dte-terrain" => ov_dte = true,
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -105,38 +130,77 @@ fn main() {
         die("размер кадра должен быть больше нуля");
     }
 
+    // 1) документ сцены: из файла или дефолтный (камера STUDY 07, валуны по умолчанию)
+    let mut doc = match &scene_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| die(&format!("--scene {path}: {e}")));
+            let d = SceneDoc::from_json(&text)
+                .unwrap_or_else(|e| die(&format!("--scene {path}: {e}")));
+            println!("moraine: сцена «{}» загружена из {path} (формат v{FORMAT_VERSION})", d.name);
+            d
+        }
+        None => SceneDoc::from_params(&SceneParams::default()),
+    };
+    // 2) явные флаги поверх сцены
+    if let Some(s) = ov_seed {
+        doc.params.seed = s;
+    }
+    if let Some(n) = ov_terrain {
+        doc.params.terrain_n = n;
+    }
+    if let Some(f) = ov_fog {
+        doc.params.fog = f;
+    }
+    if let Some(e) = ov_exposure {
+        doc.params.exposure = e;
+    }
+    if ov_dry {
+        doc.params.water = false;
+    }
+    if ov_dte {
+        doc.params.terrain_dte = Some(dte::ridged_field(doc.params.seed));
+    }
+    // 3) сохранить итоговую сцену
+    if let Some(path) = &save_scene {
+        match std::fs::write(path, doc.to_json()) {
+            Ok(()) => println!("moraine: сцена сохранена → {path}"),
+            Err(e) => die(&format!("--save-scene {path}: {e}")),
+        }
+    }
+
+    let aspect = w as f32 / h as f32;
+    let cam = doc.camera.to_camera(aspect);
+
     let t0 = Instant::now();
-    let scene = params.build();
+    let scene = doc.params.build_with_boulders(doc.boulders.clone());
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let cam = Camera {
-        pos: V3::new(512.0, 84.0, 1120.0),
-        target: V3::new(505.0, 30.0, 400.0),
-        fov_y_deg: 50.0,
-        aspect: w as f32 / h as f32,
-    };
     let cfg = RenderConfig {
         w,
         h,
         spp,
-        seed: params.seed,
+        seed: doc.params.seed,
         threads,
-        fog: params.fog,
-        exposure: params.exposure,
+        fog: doc.params.fog,
+        exposure: doc.params.exposure,
     };
     let be = backend::by_name(&backend_name);
     println!(
-        "moraine: backend {} ({:?}), terrain {n}x{n} cells, cell {:.3}, max_h {:.1}, build {:.1} ms, water {}, seed {}, sun {:.0}°/{:.1}°",
+        "moraine: backend {} ({:?}), сцена «{}», terrain {n}x{n} cells, cell {:.3}, max_h {:.1}, build {:.1} ms, water {}, seed {}, sun {:.1}°/{:.1}°, dte={}, boulders {}",
         be.name(),
         be.status(),
+        doc.name,
         scene.terrain.cell,
         scene.terrain.max_h,
         build_ms,
-        params.water,
-        params.seed,
-        params.sun_az_deg,
-        params.sun_el_deg,
-        n = params.terrain_n
+        doc.params.water,
+        doc.params.seed,
+        doc.params.sun_az_deg,
+        doc.params.sun_el_deg,
+        doc.params.terrain_dte.is_some(),
+        scene.boulders.len(),
+        n = doc.params.terrain_n
     );
 
     let t1 = Instant::now();
@@ -169,7 +233,9 @@ fn main() {
     let px = w * h;
     let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     println!("moraine: {w}x{h} spp {spp} threads {threads} → render {render_ms:.1} ms");
-    println!("moraine: лучей {all_rays} ({mray:.2} Mray, {rays_per_px:.1} луч/пиксель, {mray_s:.2} Mray/s на {px} px)");
+    println!(
+        "moraine: лучей {all_rays} ({mray:.2} Mray, {rays_per_px:.1} луч/пиксель, {mray_s:.2} Mray/s на {px} px)"
+    );
     println!(
         "moraine: блоков {} ячеек {} ({cells_per_ray:.1} ячеек/луч); png {write_ms:.1} ms; файл {out} ({bytes} байт)",
         tot.blocks, tot.cells

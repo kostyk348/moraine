@@ -1,19 +1,23 @@
-# Moraine — clean-room ландшафтный рендерер с GPU и арт-GUI (AGPL-3.0)
+# Moraine — clean-room замена Bryce 3D с GPU и арт-GUI (AGPL-3.0)
 
-**Не порт и не содержит кода/ассетов Bryce.** Решение, конфликты, паритет и волны — в [`DECISION.md`](DECISION.md) (v0.3).
+**Не порт и не содержит кода/ассетов Bryce.** Решение, конфликты, паритет и волны — в [`DECISION.md`](DECISION.md) (v0.4).
 
 ![Moraine Atelier — GPU](docs/ui-gpu.png)
 
-## Что это (v0.3.0)
+## Что это (v0.4.0)
 
-- **`moraine`** — ядро (Rust, **0 зависимостей**): процедурный рельеф (fBm + ridged, точное пересечение
-  луча с билинейной поверхностью, 2-уровневый DDA, арифметика f32 — одна с GPU), небо с облаками, вода
-  (Fresnel + отражение), тени, туман, ACES, свой PNG/PPM. CLI `moraine`.
-- **`moraine-gpu`** — GPU-бэкенд (WP1): **wgpu 30 compute**, WGSL-порт рендера (`gpu/src/shader.wgsl`);
-  приёмка против CPU: средняя разница **0.004/255**, **99.977 %** пикселей ≤ 2/255 на 640×360×8.
-  CLI `moraine-gpu --mode compare|gpu|cpu|kinds`.
-- **`moraine-ui`** — GUI на egui/eframe 0.37, тема «Moraine Atelier» (ни одного стандартного виджета):
-  переключатели **CPU/GPU**, **EN↔RU**, живые слайдеры, пресеты, превью, RENDER и SAVE PNG.
+- **`moraine`** — ядро (Rust, **0 зависимостей**): процедурный рельеф (fBm + ridged, точное пересечение луча
+  с билинейной поверхностью, 2-уровневый DDA, f32), небо с облаками, вода (Fresnel + отражение), тени, туман,
+  ACES, свой PNG/PPM.
+  - **Сцены `*.moraine.json` v1** (WP2): камера, небо, рельеф, валуны; мини-JSON без зависимостей, строгая
+    схема с путями ошибок; CLI `--scene/--save-scene`.
+  - **DTE-ядро** (WP3): граф скалярных полей — Noise (fBm/ridged), Ramp, Blend (7 режимов), Warp, Const;
+    ацикличность; **16-битная карта высот** с регенерацией в любом разрешении; CLI `--dte-terrain`.
+- **`moraine-gpu`** — GPU-бэкенд (WP1): wgpu 30 compute + WGSL-порт рендера; приёмка против CPU-эталона:
+  mean **0.004/255**, **99.977 %** пикселей ≤2/255 (640×360×8), ускорение **29.5×**. CLI `--mode compare|gpu|cpu|kinds`.
+- **`moraine-ui`** — GUI на egui/eframe 0.37, тема «Moraine Atelier»: **CPU/GPU**, **EN↔RU**, слайдеры,
+  пресеты DAWN/NOON/DUSK/STORM, живое превью, RENDER, SAVE PNG, **SAVE SCENE** (пишет `scenes/study-NN.moraine.json`);
+  стартует из `scenes/start.moraine.json`, если файл рядом.
 
 | | |
 |---|---|
@@ -22,59 +26,83 @@
 ## Сборка и запуск
 
 ```bash
-cargo test --release -p moraine          # 18/18
-cargo test --release -p moraine-gpu --lib # 1/1
+cargo test --release -p moraine            # 31/31 (ядро + DTE + JSON-сцены)
+cargo test --release -p moraine-gpu --lib  # 1/1
 
-cargo build --release -p moraine-ui      # GUI (eframe 0.37; первый билд ~15 мин, потом ~2–6 мин)
-./target/release/moraine-ui.exe          # окно; ключи: --gpu  --ru  --help
+cargo build --release -p moraine           # CLI
 ./target/release/moraine.exe --out frame.png --w 640 --h 360 --spp 8 --terrain 192 --seed 7
+./target/release/moraine.exe --scene scenes/study-07.moraine.json --out frame.png --w 640 --h 360 --spp 8
+./target/release/moraine.exe --dte-terrain --out dte.png --w 640 --h 360 --spp 8   # рельеф из DTE-графа
+./target/release/moraine.exe --save-scene my.moraine.json --out x.png --w 64 --h 36 --spp 1
 
-# GPU: приёмка CPU↔GPU (код 0 = PASS, 1 = FAIL)
-cargo build --release -p moraine-gpu
-./target/release/moraine-gpu.exe --mode compare --w 640 --h 360 --spp 8 --terrain 192
+cargo build --release -p moraine-gpu       # GPU-бэкенд + приёмка
+./target/release/moraine-gpu.exe --mode compare --w 640 --h 360 --spp 8 --terrain 192   # 0 = PASS
+
+cargo build --release -p moraine-ui        # GUI (eframe 0.37; первый билд ~15 мин)
+./target/release/moraine-ui.exe            # ключи: --gpu  --ru  --help
 ```
 
-Опции CLI `moraine`: `--out` `--w` `--h` `--spp` `--terrain` `--seed` `--backend cpu|gpu` `--fog`
-`--exposure` `--threads` `--dry` `--help`. GUI: `--gpu` (старт на GPU), `--ru` (русская раскладка).
+Сцена `*.moraine.json` v1:
 
-> Windows-заметки: (1) на Intel UHD / Win 11 дефолтный выбор бэкенда wgpu падал с 139 — на Windows по
-> умолчанию ставится `WGPU_BACKEND=dx12` (пользовательский env уважается); (2) компиляция GPU-шейдера
-> драйвером занимает 20–46 с **на процесс** (FXC/DXC) — GUI греет wgpu в фоне после старта;
-> (3) шрифты Georgia/Consolas/Segoe UI читаются из `C:\Windows\Fonts` в рантайме.
+```json
+{
+  "version": 1, "name": "study-07",
+  "camera": {"pos": [512, 84, 1120], "target": [505, 30, 400], "fov_y_deg": 50},
+  "sky": {"sun_az_deg": 128.2, "sun_el_deg": 24.2, "cloud_cover": 0.34, "fog": 0.0003, "ambient": 0.22, "exposure": 1},
+  "terrain": {"seed": 7, "n": 192, "sea_level": 14, "water": true},
+  "boulders": [{"c": [548, 22, 962], "r": 18, "albedo": [0.42, 0.39, 0.35]}]
+}
+```
+
+Порядок CLI: `--scene` загружает документ → явные флаги (`--seed --terrain --fog --exposure --dry --dte-terrain`)
+накладываются сверху → `--save-scene` пишет итог. Ошибки сцены — код возврата 2 с путём до поля.
 
 ## Замеры (17.12.2026, Intel UHD dx12, 4 потока CPU)
 
 | Прогон | CPU | GPU | Расхождение CPU↔GPU |
 |---|---|---|---|
-| 640×360 × 8 spp, terrain 192² | 2259 мс | **76.6 мс (29.5×)** | mean 0.004/255 · **99.977 % ≤2** · max 24 |
-| 960×540 × 8 spp, terrain 192² | 10668 мс | **186.0 мс (57.4×)** | mean 0.004/255 · **99.978 % ≤2** · max 54 |
-| 160×90 × 1 spp, terrain 64² | 34.6 мс | 23.0 мс | mean 0.002/255 · 99.993 % ≤2 · max 5 |
-| Kind-карта 160×90 (геометрия, без джиттера) | — | — | **0 / 14400** расхождений |
-| GUI GPU, 960×540 × 8 (подпись в окне) | — | **0.12 с** | кадр `out/study-07-960x540spp8.png` |
+| 640×360 × 8 spp, terrain 192² | ~0.9–2.3 с (нагрузка) | **76.6 мс (29.5×)** | mean 0.004/255 · 99.977 % ≤2 · max 24 |
+| 960×540 × 8 spp, terrain 192² | 10.7 с (в том же прогоне) | **186.0 мс (57.4×)** | mean 0.004/255 · 99.978 % ≤2 · max 54 |
+| 160×90 × 1 spp, terrain 64² | 34.6 мс | 23.0 мс | mean 0.002/255 · 99.993 % ≤2 |
+| Kind-карта (геометрия) | — | — | 0 / 14400 расхождений |
+| CLI 640×360×8 (v0.4) | 914.8 мс (2.99 Mray/s) | — | сцена == дефолт: **byte-identical** |
+| `--dte-terrain` 640×360×8 | 1697.0 мс, max_h 139.4 | — | 70.0 % сэмплов ≠ встроенный рельеф |
 
-CLI CPU на 640×360×8 в спокойной системе: 0.85–0.96 с (2.9–3.2 Mray/s); 1280×720×16 — 6.72 с.
-Инициализация wgpu: instance 14–43 мс · adapter 0.3–0.7 с · device 0.6–1.1 с · shader+pipeline 21–46 с.
+DTE-регенерация: 64² vs 256² — 65×65 общих вершин **равны точно** (q = u16, h = h_min + q/65535·(h_max−h_min)).
 
-## Паритет с Bryce: 6 ✅ / 10 🟡 / 14 ⬜ из 30 (затронуто 53 %, сделано 20 %)
+## Паритет с Bryce: 7 ✅ / 10 🟡 / 13 ⬜ из 30 (затронуто 57 %, сделано 23 %)
 
-Волны: **WP0** (ядро+CLI) ✅ · **WP0.5** (GUI-каркас) ✅ · **WP1** (GPU wgpu compute) ✅ ·
-далее WP2 `*.moraine.json` v1 → WP3 DTE-ядро → WP4 материалы → WP5 формы/CSG → WP6 Terrain Editor →
-WP7 свет/EXR → WP8 анимация и полировка. Детали — `DECISION.md` §6–§7.
+Закрыто: fractal terrain, солнце+ambient, AA, PNG/PPM, 64-bit, CLI, **DTE→16-бит heightmap (регенерация)**.
+Каркас: Sky Lab, вода, примитивы-сферы, материалы, bump, тени, туман, отражения, DTE-граф (ядро), GUI.
+Не начато: Terrain Editor, boolean/CSG, metaballs, instancing, lattice, trees, OBJ/DEM, прозрачность, источники
+света, HDRI, EXR, анимация; `.bry` сознательно нет (замена — свой JSON).
+
+Волны: WP0 ✅ · WP0.5 ✅ · WP1 ✅ · **WP2 ✅** · **WP3-ядро ✅** · дальше **WP4** (материалы + DTE-каналы:
+цвета/альфа/bump, 18 режимов, bump→нормаль, spec/reflect, прозрачность, JSON v2 с графом) →
+WP5 формы/CSG/metaballs/instancing → WP6 Terrain Editor → WP7 свет/EXR → WP8 анимация/полировка.
+
+**Чем уже лучше Bryce (измеримо):** 64-bit native (Bryce 7 — 32-bit, стоп с 2018) · GPU-бэкенд с
+автоприёмкой ≤2/255·99 % · открытый JSON вместо закрытого Axiom · 31 автотест · ядро без зависимостей ·
+AGPL-3.0 · RU/EN GUI. **Чего ещё нет** — см. паритет 7/30: богатство DTE, boolean, trees, анимация.
 
 ## Структура
 
 ```
 Cargo.toml            workspace: [".", "gpu", "ui"]
 src/                  ядро moraine (lib + bin), 0 зависимостей
-gpu/                  moraine-gpu: wgpu 30 compute + shader.wgsl + CLI --mode compare|kinds
-ui/                   moraine-ui: eframe/egui 0.37, арт-тема, CPU/GPU, EN↔RU
-docs/                 frame.png · frame-1280.png · ui.png · ui-gpu.png · ui-ru.png
-out/                  кадры и результаты: study-NN-WxHsppS.png, gpu-640.png, gpu-960.png
+  dte.rs              DTE-ядро: DteGraph (5 типов узлов, 7 режимов), 16-бит heightfield, ridged_field
+  scene_doc.rs        *.moraine.json v1: мини-JSON, схема, SceneDoc::{to_json,from_json,build}
+  terrain.rs sky.rs scene.rs camera.rs render.rs backend.rs image.rs noise.rs math.rs main.rs
+gpu/                  moraine-gpu: wgpu 30 compute + shader.wgsl + --mode compare|kinds
+ui/                   moraine-ui: eframe/egui 0.37, арт-тема, CPU/GPU, EN↔RU, SAVE SCENE
+scenes/               study-07.moraine.json · start.moraine.json
+docs/                 frame.png · frame-1280.png · ui.png · ui-gpu.png · ui-ru.png · ui-v04.png
+out/                  результаты прогонов: study-*.png, dte-640.png, gpu-*.png
 scripts/              check_png.py · check_shot.py · count_parity.py
-DECISION.md           решение v0.3 · CHANGELOG.md
+DECISION.md           решение v0.4 · CHANGELOG.md · LICENSE (AGPL-3.0)
 ```
 
 ## Лицензия
 
-**AGPL-3.0-or-later** (выбор владельца; полный текст — [`LICENSE`](LICENSE)). Зависимости GUI/GPU — MIT/Apache (egui/eframe/wgpu). Шрифты в
-репозиторий не входят. Целевой релиз: один `moraine-ui.exe` + папка `out/` рядом; GitHub-релиз — после WP2.
+**AGPL-3.0-or-later** (полный текст — [`LICENSE`](LICENSE)). Зависимости GUI/GPU — MIT/Apache
+(egui/eframe/wgpu). Шрифты в репозиторий не входят (читаются из `C:\Windows\Fonts` в рантайме; фолбэк — egui).

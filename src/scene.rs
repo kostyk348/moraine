@@ -4,10 +4,11 @@
 
 use crate::math::{Ray, V3};
 use crate::noise::{fbm2, ridged2};
+use crate::dte::DteGraph;
 use crate::sky::Sky;
 use crate::terrain::HeightField;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sphere {
     pub c: V3,
     pub r: f32,
@@ -48,7 +49,7 @@ pub struct Scene {
 
 /// Параметры сцены — то, что крутят слайдеры GUI и флаги CLI.
 /// Значения по умолчанию воспроизводят исходный кадр STUDY 07 (docs/frame.png).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneParams {
     pub seed: u32,
     pub terrain_n: usize,
@@ -63,6 +64,8 @@ pub struct SceneParams {
     pub fog: f32,
     pub exposure: f32,
     pub ambient: f32,
+    /// DTE-граф рельефа (WP3): если задан — высоты из 16-битной карты графа (dte.rs).
+    pub terrain_dte: Option<DteGraph>,
 }
 
 impl Default for SceneParams {
@@ -78,6 +81,7 @@ impl Default for SceneParams {
             fog: 0.00030,
             exposure: 1.0,
             ambient: 0.22,
+            terrain_dte: None,
         }
     }
 }
@@ -90,13 +94,26 @@ impl SceneParams {
         V3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).norm()
     }
 
-    /// Собрать сцену из параметров: рельеф → небо → валуны. O(N²·octaves).
-    pub fn build(&self) -> Scene {
+    /// Валуны по умолчанию: три сферы у южного берега (привязаны к уровню моря).
+    pub fn default_boulders(&self) -> Vec<Sphere> {
+        let sea = self.sea_level;
+        vec![
+            Sphere { c: V3::new(548.0, sea + 8.0, 962.0), r: 18.0, albedo: V3::new(0.42, 0.39, 0.35) },
+            Sphere { c: V3::new(596.0, sea + 3.0, 986.0), r: 9.0, albedo: V3::new(0.36, 0.34, 0.31) },
+            Sphere { c: V3::new(505.0, sea + 4.5, 1002.0), r: 6.5, albedo: V3::new(0.40, 0.37, 0.33) },
+        ]
+    }
+
+    /// Собрать сцену из параметров: рельеф (DTE или встроенный остров) → небо → примитивы.
+    pub fn build_with_boulders(&self, boulders: Vec<Sphere>) -> Scene {
         let size = 1024.0f32;
         let seed = self.seed;
-        let terrain = HeightField::from_fn(self.terrain_n, size, move |x, z| {
-            terrain_height(x, z, size, seed)
-        });
+        let terrain = match &self.terrain_dte {
+            Some(g) => crate::dte::heightfield(g, g.output, self.terrain_n, size, -12.0, 170.0),
+            None => HeightField::from_fn(self.terrain_n, size, move |x, z| {
+                terrain_height(x, z, size, seed)
+            }),
+        };
         let sea = self.sea_level;
         let sky = Sky {
             sun_dir: self.sun_dir(),
@@ -111,24 +128,6 @@ impl SceneParams {
             cloud_seed: seed ^ 0x51ED_270B,
             cloud_drift: 0.35,
         };
-        // Валуны у южного берега (за пределами острова, в воде).
-        let boulders = vec![
-            Sphere {
-                c: V3::new(548.0, sea + 8.0, 962.0),
-                r: 18.0,
-                albedo: V3::new(0.42, 0.39, 0.35),
-            },
-            Sphere {
-                c: V3::new(596.0, sea + 3.0, 986.0),
-                r: 9.0,
-                albedo: V3::new(0.36, 0.34, 0.31),
-            },
-            Sphere {
-                c: V3::new(505.0, sea + 4.5, 1002.0),
-                r: 6.5,
-                albedo: V3::new(0.40, 0.37, 0.33),
-            },
-        ];
         Scene {
             terrain,
             water_y: if self.water { Some(sea) } else { None },
@@ -136,6 +135,11 @@ impl SceneParams {
             boulders,
             seed,
         }
+    }
+
+    /// Сцена с валунами по умолчанию.
+    pub fn build(&self) -> Scene {
+        self.build_with_boulders(self.default_boulders())
     }
 }
 

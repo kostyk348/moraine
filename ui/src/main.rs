@@ -28,6 +28,7 @@ use moraine::camera::Camera;
 use moraine::math::V3;
 use moraine::render::{RenderConfig, Totals};
 use moraine::scene::SceneParams;
+use moraine::scene_doc::SceneDoc;
 use moraine_gpu::{probe, WgpuBackend};
 
 // ───────────────────────────── дизайн-токены ─────────────────────────────
@@ -267,8 +268,15 @@ impl MoraineApp {
             .name("moraine-render".into())
             .spawn(move || worker(ctx, rx_job, tx_done))
             .expect("не удалось стартовать поток рендера");
+        // Стартовая сцена: scenes/start.moraine.json (если лежит рядом) — WP2
+        let mut params = SceneParams::default();
+        if let Ok(txt) = std::fs::read_to_string("scenes/start.moraine.json") {
+            if let Ok(doc) = SceneDoc::from_json(&txt) {
+                params = doc.params;
+            }
+        }
         MoraineApp {
-            params: SceneParams::default(),
+            params,
             fonts,
             tx,
             rx,
@@ -500,6 +508,30 @@ impl MoraineApp {
             FontId::new(9.0, f.mono.clone()),
             DIM,
         );
+
+        // SAVE SCENE: пишет scenes/study-NN.moraine.json (без системного диалога)
+        let sr = Rect::from_min_size(pos2(x, rail.bottom() - 30.0), vec2(w, 16.0));
+        let sresp = ui.interact(sr, ui.make_persistent_id("mo-save-scene"), Sense::click());
+        let shov = sresp.hovered();
+        if shov {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.text(
+            pos2(x, sr.top()),
+            Align2::LEFT_TOP,
+            tr(self.lang, "savescene"),
+            FontId::new(9.5, f.mono.clone()),
+            if shov { CYAN } else { MUTED },
+        );
+        if sresp.clicked() {
+            let doc = SceneDoc::from_params(&self.params);
+            let _ = std::fs::create_dir_all("scenes");
+            let path = format!("scenes/study-{:02}.moraine.json", self.params.seed);
+            match std::fs::write(&path, doc.to_json()) {
+                Ok(()) => self.toast = Some((format!("→ {path}"), Instant::now())),
+                Err(e) => self.toast = Some((format!("(!) scene: {e}"), Instant::now())),
+            }
+        }
 
         if changed {
             self.presets_active = None;
@@ -1075,6 +1107,7 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "noon" => if ru { "ПОЛДЕНЬ" } else { "NOON" },
         "dusk" => if ru { "ЗАКАТ" } else { "DUSK" },
         "storm" => if ru { "ШТОРМ" } else { "STORM" },
+        "savescene" => if ru { "СОХРАНИТЬ СЦЕНУ → scenes/study-NN.moraine.json" } else { "SAVE SCENE → scenes/study-NN.moraine.json" },
         _ => key,
     }
 }
