@@ -1,0 +1,14 @@
+[package]
+name = "moraine-gpu"
+version = "0.3.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Moraine GPU backend (WP1): wgpu 30 compute, WGSL port of render.rs; CPU stays the reference"
+
+[dependencies]
+moraine = { path = ".." }
+wgpu = "30"
+
+[[bin]]
+name = "moraine-gpu"
+path = "src/main.rs"

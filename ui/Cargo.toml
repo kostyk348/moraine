@@ -1,0 +1,12 @@
+[package]
+name = "moraine-ui"
+version = "0.3.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Moraine Atelier — кастомный egui-интерфейс (арт-проект) поверх ядра moraine"
+
+[dependencies]
+moraine = { path = ".." }
+moraine-gpu = { path = "../gpu" }
+# eframe 0.37: wgpu-бэкенд по умолчанию (тот же wgpu пойдёт в GPU-рендер, веха M1)
+eframe = "0.37"

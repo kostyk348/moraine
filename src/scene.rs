@@ -1,0 +1,227 @@
+//! Описание сцены: параметры (SceneParams) + собранные данные (Scene: террейн, вода,
+//! небо, примитивы). Модуль собирает данные, но не рендерит; рендер знает сцену через
+//! эти поля. Слайдеры GUI и флаги CLI меняют только `SceneParams`.
+
+use crate::math::{Ray, V3};
+use crate::noise::{fbm2, ridged2};
+use crate::sky::Sky;
+use crate::terrain::HeightField;
+
+#[derive(Clone)]
+pub struct Sphere {
+    pub c: V3,
+    pub r: f32,
+    pub albedo: V3,
+}
+
+impl Sphere {
+    /// Ближайшее пересечение в (tmin, tmax). O(1).
+    #[inline]
+    pub fn intersect(&self, ray: &Ray, tmin: f32, tmax: f32) -> Option<f32> {
+        let oc = ray.o - self.c;
+        let b = oc.dot(ray.d);
+        let cc = oc.dot(oc) - self.r * self.r;
+        let disc = b * b - cc;
+        if disc < 0.0 {
+            return None;
+        }
+        let sq = disc.sqrt();
+        let t1 = -b - sq;
+        if t1 > tmin && t1 < tmax {
+            return Some(t1);
+        }
+        let t2 = -b + sq;
+        if t2 > tmin && t2 < tmax {
+            return Some(t2);
+        }
+        None
+    }
+}
+
+pub struct Scene {
+    pub terrain: HeightField,
+    pub water_y: Option<f32>,
+    pub sky: Sky,
+    pub boulders: Vec<Sphere>,
+    pub seed: u32,
+}
+
+/// Параметры сцены — то, что крутят слайдеры GUI и флаги CLI.
+/// Значения по умолчанию воспроизводят исходный кадр STUDY 07 (docs/frame.png).
+#[derive(Clone, Debug)]
+pub struct SceneParams {
+    pub seed: u32,
+    pub terrain_n: usize,
+    /// Азимут солнца, градусы: 0° = +X, 90° = +Z. 128.2° — слева-сзади от камеры.
+    pub sun_az_deg: f32,
+    /// Высота солнца над горизонтом, градусы.
+    pub sun_el_deg: f32,
+    pub cloud_cover: f32,
+    pub sea_level: f32,
+    pub water: bool,
+    /// Плотность тумана на единицу расстояния.
+    pub fog: f32,
+    pub exposure: f32,
+    pub ambient: f32,
+}
+
+impl Default for SceneParams {
+    fn default() -> Self {
+        SceneParams {
+            seed: 7,
+            terrain_n: 192,
+            sun_az_deg: 128.2,
+            sun_el_deg: 24.2,
+            cloud_cover: 0.34,
+            sea_level: 14.0,
+            water: true,
+            fog: 0.00030,
+            exposure: 1.0,
+            ambient: 0.22,
+        }
+    }
+}
+
+impl SceneParams {
+    /// Единичный вектор НА солнце из азимута/высоты.
+    pub fn sun_dir(&self) -> V3 {
+        let el = self.sun_el_deg.clamp(-20.0, 89.9).to_radians();
+        let az = self.sun_az_deg.to_radians();
+        V3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).norm()
+    }
+
+    /// Собрать сцену из параметров: рельеф → небо → валуны. O(N²·octaves).
+    pub fn build(&self) -> Scene {
+        let size = 1024.0f32;
+        let seed = self.seed;
+        let terrain = HeightField::from_fn(self.terrain_n, size, move |x, z| {
+            terrain_height(x, z, size, seed)
+        });
+        let sea = self.sea_level;
+        let sky = Sky {
+            sun_dir: self.sun_dir(),
+            sun_color: V3::new(1.0, 0.86, 0.68),
+            sun_intensity: 1.75,
+            zenith: V3::new(0.10, 0.21, 0.46),
+            horizon: V3::new(0.52, 0.57, 0.66),
+            ground: V3::new(0.10, 0.11, 0.13),
+            ambient: self.ambient,
+            cloud_cover: self.cloud_cover,
+            cloud_alt: 900.0,
+            cloud_seed: seed ^ 0x51ED_270B,
+            cloud_drift: 0.35,
+        };
+        // Валуны у южного берега (за пределами острова, в воде).
+        let boulders = vec![
+            Sphere {
+                c: V3::new(548.0, sea + 8.0, 962.0),
+                r: 18.0,
+                albedo: V3::new(0.42, 0.39, 0.35),
+            },
+            Sphere {
+                c: V3::new(596.0, sea + 3.0, 986.0),
+                r: 9.0,
+                albedo: V3::new(0.36, 0.34, 0.31),
+            },
+            Sphere {
+                c: V3::new(505.0, sea + 4.5, 1002.0),
+                r: 6.5,
+                albedo: V3::new(0.40, 0.37, 0.33),
+            },
+        ];
+        Scene {
+            terrain,
+            water_y: if self.water { Some(sea) } else { None },
+            sky,
+            boulders,
+            seed,
+        }
+    }
+}
+
+/// Процедурная высота острова: fBm (основа) + ridged (хребты) + island-маска.
+/// Детерминирована по (x, z, seed).
+pub fn terrain_height(x: f32, z: f32, size: f32, seed: u32) -> f32 {
+    let u = x / size;
+    let v = z / size;
+    let cx = u * 2.0 - 1.0;
+    let cz = v * 2.0 - 1.0;
+    let d = (cx * cx + cz * cz).sqrt();
+    // 1 внутри радиуса ~0.3, 0 за ~1.05
+    let t = ((d - 1.05) / (0.30 - 1.05)).clamp(0.0, 1.0);
+    let falloff = t * t * (3.0 - 2.0 * t);
+    let base = fbm2(u * 3.1 + 3.7, v * 3.1 - 1.9, 6, seed, 2.02, 0.5);
+    let ridge = ridged2(u * 2.3 + 11.3, v * 2.3 - 4.7, 6, seed ^ 0x9E37_79B9, 2.07, 0.52);
+    let raw = 0.48 * base + 0.62 * ridge.powf(1.5);
+    raw * falloff * 170.0 - 12.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_intersect_hits_and_misses() {
+        let s = Sphere {
+            c: V3::new(0.0, 0.0, 0.0),
+            r: 1.0,
+            albedo: V3::splat(0.5),
+        };
+        let hit = Ray::new(V3::new(0.0, 0.0, 5.0), V3::new(0.0, 0.0, -1.0));
+        let t = s.intersect(&hit, 1e-3, 1e3).expect("должен попасть");
+        assert!((t - 4.0).abs() < 1e-5);
+        let miss = Ray::new(V3::new(0.0, 2.0, 5.0), V3::new(0.0, 0.0, -1.0));
+        assert!(s.intersect(&miss, 1e-3, 1e3).is_none());
+    }
+
+    #[test]
+    fn terrain_has_sea_below_and_peaks_above() {
+        let s = SceneParams {
+            terrain_n: 64,
+            ..Default::default()
+        }
+        .build();
+        assert!(s.terrain.max_h > 60.0, "пики слишком низкие: {}", s.terrain.max_h);
+        let sea = s.water_y.unwrap();
+        // угол поля — под водой (край острова)
+        assert!(s.terrain.height_clamped(2.0, 2.0) < sea);
+        // центр — суша
+        assert!(s.terrain.height_clamped(512.0, 512.0) > sea);
+    }
+
+    #[test]
+    fn default_sun_matches_original_shot() {
+        let p = SceneParams::default();
+        let d = p.sun_dir();
+        // исходный вектор (-0.55, 0.40, 0.70).norm()
+        let o = V3::new(-0.55, 0.40, 0.70).norm();
+        assert!((d - o).len() < 2e-3, "sun_dir={d:?} vs {o:?}");
+        // азимут/высота реально меняют направление
+        let p2 = SceneParams {
+            sun_az_deg: 300.0,
+            sun_el_deg: 60.0,
+            ..Default::default()
+        };
+        assert!((p2.sun_dir() - d).len() > 0.5);
+        assert!(p2.sun_dir().y > 0.85);
+    }
+
+    #[test]
+    fn water_toggle_and_sea_level_affect_scene() {
+        let dry = SceneParams {
+            water: false,
+            terrain_n: 32,
+            ..Default::default()
+        }
+        .build();
+        assert!(dry.water_y.is_none());
+        let hi = SceneParams {
+            sea_level: 30.0,
+            terrain_n: 32,
+            ..Default::default()
+        }
+        .build();
+        assert_eq!(hi.water_y, Some(30.0));
+        assert!((hi.boulders[0].c.y - 38.0).abs() < 1e-4);
+    }
+}

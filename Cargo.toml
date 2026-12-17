@@ -1,0 +1,25 @@
+[package]
+name = "moraine"
+version = "0.3.0"
+edition = "2021"
+description = "Moraine — clean-room procedural landscape renderer (Bryce-like). No code, assets or file-format internals from Bryce."
+license = "AGPL-3.0-or-later"
+
+[lib]
+name = "moraine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moraine"
+path = "src/main.rs"
+
+[dependencies]
+# Намеренно пусто: ядро zero-dependency. GUI живёт в отдельном крейте `ui/` (egui/eframe).
+
+[workspace]
+members = [".", "gpu", "ui"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
