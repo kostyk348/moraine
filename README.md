@@ -76,5 +76,5 @@ DECISION.md           решение v0.3 · CHANGELOG.md
 
 ## Лицензия
 
-**AGPL-3.0-or-later** (выбор владельца). Зависимости GUI/GPU — MIT/Apache (egui/eframe/wgpu). Шрифты в
+**AGPL-3.0-or-later** (выбор владельца; полный текст — [`LICENSE`](LICENSE)). Зависимости GUI/GPU — MIT/Apache (egui/eframe/wgpu). Шрифты в
 репозиторий не входят. Целевой релиз: один `moraine-ui.exe` + папка `out/` рядом; GitHub-релиз — после WP2.
