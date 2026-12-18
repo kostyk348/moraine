@@ -2,11 +2,11 @@
   "version": 1,
   "name": "study-07",
   "camera": {"pos": [512, 84, 1120], "target": [505, 30, 400], "fov_y_deg": 50},
-  "sky": {"sun_az_deg": 128.2, "sun_el_deg": 24.2, "cloud_cover": 0.34, "fog": 0.0003, "ambient": 0.22, "exposure": 1},
+  "sky": {"sun_az_deg": 140, "sun_el_deg": 13, "cloud_cover": 0.38, "fog": 0.00025, "ambient": 0.18, "exposure": 1},
   "terrain": {"seed": 7, "n": 192, "sea_level": 14, "water": true},
   "boulders": [
-    {"c": [548, 22, 962], "r": 18, "albedo": [0.42, 0.39, 0.35]},
-    {"c": [596, 17, 986], "r": 9, "albedo": [0.36, 0.34, 0.31]},
-    {"c": [505, 18.5, 1002], "r": 6.5, "albedo": [0.4, 0.37, 0.33]}
+    {"c": [408, 19, 896], "r": 10, "albedo": [0.12, 0.11, 0.1]},
+    {"c": [442, 16.5, 922], "r": 5.5, "albedo": [0.1, 0.095, 0.09]},
+    {"c": [372, 16, 934], "r": 4.2, "albedo": [0.11, 0.1, 0.095]}
   ]
 }

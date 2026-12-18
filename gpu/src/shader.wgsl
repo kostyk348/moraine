@@ -387,15 +387,19 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let y = d.y;
     var c: vec3<f32>;
     if (y >= 0.0) {
-        let t = pow(max(y, 0.0), 0.42);
+        let t = pow(max(y, 0.0), 0.55);
         c = mix(U.horizon.rgb, U.zenith.rgb, t);
     } else {
         c = mix(U.ground.rgb, U.horizon.rgb, pow(clamp(1.0 + y, 0.0, 1.0), 1.5));
     }
+    if (y > 0.0) {
+        let warm = pow(1.0 - min(y, 1.0), 5.0) * (0.30 + 0.70 * max(dot(d, U.sun.xyz), 0.0));
+        c = c + U.sun_color.rgb * (warm * 0.32);
+    }
     let sd = max(dot(d, U.sun.xyz), 0.0);
     if (sd > 0.0) {
         let disc = sstep(0.99985, 0.99993, sd) * 22.0;
-        let glow = pow(sd, 180.0) * 0.55 + pow(sd, 24.0) * 0.16 + pow(sd, 4.0) * 0.05;
+        let glow = pow(sd, 180.0) * 0.60 + pow(sd, 90.0) * 0.45 + pow(sd, 18.0) * 0.08;
         c = c + U.sun_color.rgb * ((disc + glow * U.sun.w));
     }
     let cover = U.zenith.w;
@@ -408,9 +412,9 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
         let edge = 1.0 - cover;
         let cov = sstep(edge, edge + 0.28, n);
         let fadev = sstep(0.012, 0.14, y);
-        let lit = 0.55 + 0.50 * sd;
-        let shade = 0.62 + 0.55 * clamp(n - edge, 0.0, 1.0);
-        let cloud_col = (U.horizon.rgb * 0.50 + U.sun_color.rgb * 0.50 * lit) * shade;
+        let lit = 0.25 + 0.95 * sd;
+        let shade = 0.42 + 0.95 * clamp(n - edge, 0.0, 1.0);
+        let cloud_col = (U.horizon.rgb * 0.35 + U.sun_color.rgb * 0.65 * lit) * shade;
         c = mix(c, cloud_col, cov * fadev * 0.82);
     }
     return c;
@@ -465,17 +469,17 @@ fn shade_terrain(p: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
     let slope = 1.0 - n.y;
     let sea = water_y();
     let rel = clamp((p.y - sea) / 125.0, 0.0, 1.0);
-    let rock = vec3<f32>(0.36, 0.33, 0.30);
-    let grass = vec3<f32>(0.17, 0.29, 0.12);
-    let sand = vec3<f32>(0.60, 0.53, 0.38);
-    let snow = vec3<f32>(0.92, 0.94, 0.97);
+    let rock = vec3<f32>(0.17, 0.145, 0.12);
+    let grass = vec3<f32>(0.09, 0.20, 0.05);
+    let sand = vec3<f32>(0.45, 0.37, 0.25);
+    let snow = vec3<f32>(0.86, 0.88, 0.93);
 
     var albedo = mix(grass, sand, 1.0 - sstep(0.0, 0.10, rel));
     let m = fbm2(p.x * 0.013, p.z * 0.013, 4u, 77u, 2.0, 0.5);
     albedo = albedo * (0.72 + 0.56 * m);
     let rock_w = max(sstep(0.22, 0.50, slope), sstep(0.45, 0.80, rel));
     albedo = mix(albedo, rock, rock_w);
-    let snow_w = sstep(0.78, 0.93, rel) * (1.0 - sstep(0.30, 0.55, slope));
+    let snow_w = sstep(0.68, 0.86, rel) * (1.0 - sstep(0.30, 0.55, slope));
     albedo = mix(albedo, snow, snow_w);
     let grain = fbm2(p.x * 0.09, p.z * 0.09, 3u, 131u, 2.1, 0.55);
     albedo = albedo * (0.86 + 0.28 * grain);
@@ -588,7 +592,7 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
         let cosi = max(dot(-d, n), 0.0);
         let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
         let rdir = reflect(d, n);
-        let deep = vec3<f32>(0.012, 0.050, 0.066);
+        let deep = vec3<f32>(0.004, 0.020, 0.032);
         let sd = max(dot(rdir, U.sun.xyz), 0.0);
         let glint = U.sun_color.rgb * ((pow(sd, 700.0) * 14.0 + pow(sd, 60.0) * 0.20) * U.sun.w);
         let base = deep * (1.0 - fres) + glint;

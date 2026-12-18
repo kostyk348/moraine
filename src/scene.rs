@@ -73,14 +73,14 @@ impl Default for SceneParams {
         SceneParams {
             seed: 7,
             terrain_n: 192,
-            sun_az_deg: 128.2,
-            sun_el_deg: 24.2,
-            cloud_cover: 0.34,
+            sun_az_deg: 140.0,
+            sun_el_deg: 13.0,
+            cloud_cover: 0.38,
             sea_level: 14.0,
             water: true,
-            fog: 0.00030,
+            fog: 0.00025,
             exposure: 1.0,
-            ambient: 0.22,
+            ambient: 0.18,
             terrain_dte: None,
         }
     }
@@ -94,13 +94,13 @@ impl SceneParams {
         V3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).norm()
     }
 
-    /// Валуны по умолчанию: три сферы у южного берега (привязаны к уровню моря).
+    /// Скалы по умолчанию: три тёмных сферы у южного берега (привязаны к уровню моря).
     pub fn default_boulders(&self) -> Vec<Sphere> {
         let sea = self.sea_level;
         vec![
-            Sphere { c: V3::new(548.0, sea + 8.0, 962.0), r: 18.0, albedo: V3::new(0.42, 0.39, 0.35) },
-            Sphere { c: V3::new(596.0, sea + 3.0, 986.0), r: 9.0, albedo: V3::new(0.36, 0.34, 0.31) },
-            Sphere { c: V3::new(505.0, sea + 4.5, 1002.0), r: 6.5, albedo: V3::new(0.40, 0.37, 0.33) },
+            Sphere { c: V3::new(408.0, sea + 5.0, 896.0), r: 10.0, albedo: V3::new(0.12, 0.11, 0.10) },
+            Sphere { c: V3::new(442.0, sea + 2.5, 922.0), r: 5.5, albedo: V3::new(0.10, 0.095, 0.09) },
+            Sphere { c: V3::new(372.0, sea + 2.0, 934.0), r: 4.2, albedo: V3::new(0.11, 0.10, 0.095) },
         ]
     }
 
@@ -117,11 +117,11 @@ impl SceneParams {
         let sea = self.sea_level;
         let sky = Sky {
             sun_dir: self.sun_dir(),
-            sun_color: V3::new(1.0, 0.86, 0.68),
-            sun_intensity: 1.75,
-            zenith: V3::new(0.10, 0.21, 0.46),
-            horizon: V3::new(0.52, 0.57, 0.66),
-            ground: V3::new(0.10, 0.11, 0.13),
+            sun_color: V3::new(1.0, 0.68, 0.40),
+            sun_intensity: 3.1,
+            zenith: V3::new(0.006, 0.020, 0.10),
+            horizon: V3::new(0.20, 0.32, 0.52),
+            ground: V3::new(0.07, 0.075, 0.085),
             ambient: self.ambient,
             cloud_cover: self.cloud_cover,
             cloud_alt: 900.0,
@@ -157,7 +157,7 @@ pub fn terrain_height(x: f32, z: f32, size: f32, seed: u32) -> f32 {
     let base = fbm2(u * 3.1 + 3.7, v * 3.1 - 1.9, 6, seed, 2.02, 0.5);
     let ridge = ridged2(u * 2.3 + 11.3, v * 2.3 - 4.7, 6, seed ^ 0x9E37_79B9, 2.07, 0.52);
     let raw = 0.48 * base + 0.62 * ridge.powf(1.5);
-    raw * falloff * 170.0 - 12.0
+    raw * falloff * 225.0 - 12.0
 }
 
 #[cfg(test)]
@@ -197,9 +197,10 @@ mod tests {
     fn default_sun_matches_original_shot() {
         let p = SceneParams::default();
         let d = p.sun_dir();
-        // исходный вектор (-0.55, 0.40, 0.70).norm()
-        let o = V3::new(-0.55, 0.40, 0.70).norm();
+        // свет сзади-слева az 140°, el 13°: (-0.7464, 0.2250, 0.6264)
+        let o = V3::new(-0.7464, 0.2250, 0.6264);
         assert!((d - o).len() < 2e-3, "sun_dir={d:?} vs {o:?}");
+        assert!(d.z > 0.4 && d.x < -0.5 && d.y > 0.15 && d.y < 0.45, "свет сзади-слева, низкий: {d:?}");
         // азимут/высота реально меняют направление
         let p2 = SceneParams {
             sun_az_deg: 300.0,
@@ -226,6 +227,6 @@ mod tests {
         }
         .build();
         assert_eq!(hi.water_y, Some(30.0));
-        assert!((hi.boulders[0].c.y - 38.0).abs() < 1e-4);
+        assert!((hi.boulders[0].c.y - 35.0).abs() < 1e-4);
     }
 }

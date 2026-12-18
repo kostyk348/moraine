@@ -424,7 +424,7 @@ impl MoraineApp {
         y += section(p, &f, x, y, w, "01", tr(self.lang, "s01"));
 
         let mut v = self.params.sun_az_deg;
-        if slider(ui, p, &f, x, y, w, "az", tr(self.lang, "az"), &mut v, 0.0, 360.0, 128.0, |v| {
+        if slider(ui, p, &f, x, y, w, "az", tr(self.lang, "az"), &mut v, 0.0, 360.0, 140.0, |v| {
             format!("{v:.0}°")
         }) {
             self.params.sun_az_deg = v;
@@ -433,7 +433,7 @@ impl MoraineApp {
         y += 44.0;
 
         let mut v = self.params.sun_el_deg;
-        if slider(ui, p, &f, x, y, w, "el", tr(self.lang, "el"), &mut v, 3.0, 80.0, 23.6, |v| {
+        if slider(ui, p, &f, x, y, w, "el", tr(self.lang, "el"), &mut v, 3.0, 80.0, 13.0, |v| {
             format!("{v:.1}°")
         }) {
             self.params.sun_el_deg = v;
@@ -444,7 +444,7 @@ impl MoraineApp {
         y += section(p, &f, x, y, w, "02", tr(self.lang, "s02"));
 
         let mut v = self.params.cloud_cover;
-        if slider(ui, p, &f, x, y, w, "cloud", tr(self.lang, "cloud"), &mut v, 0.0, 1.0, 0.34, |v| {
+        if slider(ui, p, &f, x, y, w, "cloud", tr(self.lang, "cloud"), &mut v, 0.0, 1.0, 0.38, |v| {
             format!("{v:.2}")
         }) {
             self.params.cloud_cover = v;
@@ -453,7 +453,7 @@ impl MoraineApp {
         y += 44.0;
 
         let mut v = self.params.fog * 1000.0;
-        if slider(ui, p, &f, x, y, w, "fog", tr(self.lang, "fog"), &mut v, 0.0, 1.2, 0.30, |v| {
+        if slider(ui, p, &f, x, y, w, "fog", tr(self.lang, "fog"), &mut v, 0.0, 1.2, 0.25, |v| {
             format!("{v:.2}")
         }) {
             self.params.fog = v / 1000.0;
@@ -462,7 +462,7 @@ impl MoraineApp {
         y += 44.0;
 
         let mut v = self.params.ambient;
-        if slider(ui, p, &f, x, y, w, "amb", tr(self.lang, "amb"), &mut v, 0.05, 0.55, 0.22, |v| {
+        if slider(ui, p, &f, x, y, w, "amb", tr(self.lang, "amb"), &mut v, 0.05, 0.55, 0.18, |v| {
             format!("{v:.2}")
         }) {
             self.params.ambient = v;

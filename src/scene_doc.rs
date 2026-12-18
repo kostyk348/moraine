@@ -5,7 +5,7 @@
 //! ```json
 //! { "version": 1, "name": "study-07",
 //!   "camera":  { "pos": [x,y,z], "target": [x,y,z], "fov_y_deg": 50 },
-//!   "sky":     { "sun_az_deg": 128.2, "sun_el_deg": 24.2, "cloud_cover": 0.34,
+//!   "sky":     { "sun_az_deg": 140.0, "sun_el_deg": 13.0, "cloud_cover": 0.38,
 //!                "fog": 0.0003, "ambient": 0.22, "exposure": 1.0 },
 //!   "terrain": { "seed": 7, "n": 192, "sea_level": 14, "water": true },
 //!   "boulders":[ { "c": [x,y,z], "r": 18, "albedo": [r,g,b] }, ... ] }
@@ -561,7 +561,7 @@ mod tests {
         let doc = SceneDoc::from_json("{\"version\": 1}").unwrap();
         assert_eq!(doc.params.terrain_n, 192);
         assert_eq!(doc.params.seed, 7);
-        assert_eq!(doc.params.sun_az_deg, 128.2);
+        assert_eq!(doc.params.sun_az_deg, 140.0);
         assert_eq!(doc.camera, CameraSpec::study07());
         assert_eq!(doc.boulders.len(), 3);
         assert_eq!(doc.name, "study-07");
@@ -657,6 +657,6 @@ mod tests {
         let doc = SceneDoc::from_params(&p);
         assert_eq!(doc.camera.to_camera(1.0).pos, V3::new(512.0, 84.0, 1120.0));
         assert_eq!(doc.boulders.len(), 3);
-        assert!((doc.boulders[0].c.y - (p.sea_level + 8.0)).abs() < 1e-5);
+        assert!((doc.boulders[0].c.y - (p.sea_level + 5.0)).abs() < 1e-5);
     }
 }

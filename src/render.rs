@@ -164,10 +164,10 @@ fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, acc: &mut Acc, cfg: &RenderCo
     let sea = scene.water_y.unwrap_or(0.0);
     let rel = ((p.y - sea) / 125.0).clamp(0.0, 1.0);
 
-    let rock = V3::new(0.36, 0.33, 0.30);
-    let grass = V3::new(0.17, 0.29, 0.12);
-    let sand = V3::new(0.60, 0.53, 0.38);
-    let snow = V3::new(0.92, 0.94, 0.97);
+    let rock = V3::new(0.17, 0.145, 0.12);
+    let grass = V3::new(0.09, 0.20, 0.05);
+    let sand = V3::new(0.45, 0.37, 0.25);
+    let snow = V3::new(0.86, 0.88, 0.93);
 
     // берег → трава, пятна по шуму
     let mut albedo = grass.lerp(sand, 1.0 - smoothstep(0.0, 0.10, rel));
@@ -177,7 +177,7 @@ fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, acc: &mut Acc, cfg: &RenderCo
     let rock_w = smoothstep(0.22, 0.50, slope).max(smoothstep(0.45, 0.80, rel));
     albedo = albedo.lerp(rock, rock_w);
     // вершины → снег (на пологих)
-    let snow_w = smoothstep(0.78, 0.93, rel) * (1.0 - smoothstep(0.30, 0.55, slope));
+    let snow_w = smoothstep(0.68, 0.86, rel) * (1.0 - smoothstep(0.30, 0.55, slope));
     albedo = albedo.lerp(snow, snow_w);
     // мелкая зернистость
     let grain = fbm2(p.x * 0.09, p.z * 0.09, 3, 131, 2.1, 0.55);
@@ -232,7 +232,7 @@ fn shade_water(
     } else {
         V3::new(0.02, 0.05, 0.07)
     };
-    let deep = V3::new(0.012, 0.050, 0.066);
+    let deep = V3::new(0.004, 0.020, 0.032);
     let mut col = deep.lerp(refl, fres);
     // солнечный блик на воде
     let sd = rdir.dot(scene.sky.sun_dir).max(0.0);

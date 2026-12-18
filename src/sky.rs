@@ -26,17 +26,22 @@ impl Sky {
         let y = d.y;
         let mut c = if y >= 0.0 {
             // горизонт ярче и теплее, зенит синее
-            let t = (y.max(0.0)).powf(0.42);
+            let t = (y.max(0.0)).powf(0.55);
             self.horizon.lerp(self.zenith, t)
         } else {
             self.ground.lerp(self.horizon, (1.0 + y).clamp(0.0, 1.0).powf(1.5))
         };
 
+        // тёплая полоса у горизонта на стороне солнца (закатный воздух)
+        if y > 0.0 {
+            let warm = (1.0 - y.min(1.0)).powf(5.0) * (0.30 + 0.70 * d.dot(self.sun_dir).max(0.0));
+            c = c + self.sun_color * (warm * 0.32);
+        }
         let sd = d.dot(self.sun_dir).max(0.0);
         if sd > 0.0 {
             // диск ~0.5° + два гало-ореола
             let disc = smoothstep(0.99985, 0.99993, sd) * 22.0;
-            let glow = sd.powf(180.0) * 0.55 + sd.powf(24.0) * 0.16 + sd.powf(4.0) * 0.05;
+            let glow = sd.powf(180.0) * 0.60 + sd.powf(90.0) * 0.45 + sd.powf(18.0) * 0.08;
             c = c + self.sun_color * (disc + glow * self.sun_intensity);
         }
 
@@ -52,10 +57,10 @@ impl Sky {
             let cov = smoothstep(edge, edge + 0.28, n);
             // борт облака: подмешиваем сам шум, чтобы не было «молока»
             let fade = smoothstep(0.012, 0.14, y);
-            let lit = 0.55 + 0.50 * sd.max(0.0);
-            let shade = 0.62 + 0.55 * (n - edge).clamp(0.0, 1.0);
+            let lit = 0.25 + 0.95 * sd.max(0.0);
+            let shade = 0.42 + 0.95 * (n - edge).clamp(0.0, 1.0);
             let cloud_col =
-                (self.horizon * 0.50 + self.sun_color * 0.50 * lit).hadamard(V3::splat(shade));
+                (self.horizon * 0.35 + self.sun_color * 0.65 * lit).hadamard(V3::splat(shade));
             c = c.lerp(cloud_col, cov * fade * 0.82);
         }
         c
