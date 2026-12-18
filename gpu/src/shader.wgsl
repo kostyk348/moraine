@@ -26,6 +26,8 @@ struct Params {
     seeds: vec4<u32>,     // cloud_seed, 0, 0, 0
     tmat0: vec4<f32>,     // snow_lo, snow_hi, rock_slope_lo, rock_slope_hi
     tmat1: vec4<f32>,     // rock_rel_lo, rock_rel_hi, 0, 0
+    extra: vec4<f32>,     // light_count, env_w, env_h, has_env
+    extra2: vec4<f32>,    // sun_soft_rad, 0, 0, 0
 };
 
 @group(0) @binding(0) var<storage, read> g_h: array<f32>;
@@ -34,6 +36,8 @@ struct Params {
 @group(0) @binding(3) var<uniform> U: Params;
 @group(0) @binding(4) var<storage, read_write> g_out: array<u32>;
 @group(0) @binding(5) var<storage, read> g_mats: array<vec4<f32>>;   // 4 vec4 на материал
+@group(0) @binding(6) var<storage, read> g_lights: array<vec4<f32>>; // 4 vec4 на свет: [pos,radius],[color,intensity],[dir,kind],[angle,soft,0,0]
+@group(0) @binding(7) var<storage, read> g_env: array<f32>;          // equirect RGB f32 сверху вниз
 
 const INF: f32 = 1e30;
 const EPS_T: f32 = 1e-2;
@@ -566,13 +570,67 @@ fn hemisphere(n: vec3<f32>) -> vec3<f32> {
     return top * U.sun_color.w;
 }
 
+// ── HDRI/IBL (узел 26): equirect-карта окружения (CPU ≡ env.rs::sample) ──
+fn env_texel(x: i32, y: i32, w: i32) -> vec3<f32> {
+    let i = (y * w + x) * 3;
+    return vec3<f32>(g_env[i], g_env[i + 1], g_env[i + 2]);
+}
+
+fn env_sample(d_in: vec3<f32>) -> vec3<f32> {
+    let d = normalize(d_in);
+    let w = i32(U.extra.y);
+    let h = i32(U.extra.z);
+    let u = clamp(atan2(d.z, d.x) / (2.0 * 3.14159265) + 0.5, 0.0, 1.0);
+    let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.14159265, 0.0, 1.0);
+    let fx = u * f32(w) - 0.5;
+    let fy = v * f32(h) - 0.5;
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let ix0 = i32(x0);
+    let iy0 = i32(y0);
+    let xa = ((ix0 % w) + w) % w;
+    let xb = ((ix0 + 1) % w + w) % w;
+    let ya = clamp(iy0, 0, h - 1);
+    let yb = clamp(iy0 + 1, 0, h - 1);
+    let c00 = env_texel(xa, ya, w);
+    let c10 = env_texel(xb, ya, w);
+    let c01 = env_texel(xa, yb, w);
+    let c11 = env_texel(xb, yb, w);
+    let top = mix(c00, c10, tx);
+    let bot = mix(c01, c11, tx);
+    return max(mix(top, bot, ty), vec3<f32>(0.0));
+}
+
+/// Цвет окружения: env-карта или аналитическое небо (CPU ≡ render::bg).
+fn bg(d: vec3<f32>) -> vec3<f32> {
+    if (U.extra.w > 0.5) {
+        return env_sample(d);
+    }
+    return sky_radiance(d);
+}
+
+/// Ambient: IBL-приближение env(n′)·ambient или полусфера (CPU ≡ render::ambient).
+fn ambient(n: vec3<f32>) -> vec3<f32> {
+    if (U.extra.w > 0.5) {
+        return env_sample(normalize(vec3<f32>(n.x, max(n.y, 0.05), n.z))) * U.sun_color.w;
+    }
+    return hemisphere(n);
+}
+
 // Видимость солнца с учётом прозрачности: непрозрачное/рельеф → 0, стекло пропускает (1-opacity).
-fn sun_vis(o: vec3<f32>, d: vec3<f32>) -> f32 {
+// max_t ограничивает дистанцию (для ламп — расстояние до источника). CPU ≡ sun_visibility.
+fn sun_vis(o: vec3<f32>, d: vec3<f32>, max_t_in: f32) -> f32 {
     var vis = 1.0;
     var origin = o;
+    var max_t = max_t_in;
     for (var k = 0; k < 4; k++) {
-        let tt = terrain_intersect(origin, d, 0.05, 1e5);
-        var best = INF;
+        if (max_t <= 0.05) {
+            return vis;
+        }
+        let tt = terrain_intersect(origin, d, 0.05, max_t);
+        var best = max_t;
         if (tt >= 0.0) {
             best = tt;
         }
@@ -600,6 +658,7 @@ fn sun_vis(o: vec3<f32>, d: vec3<f32>) -> f32 {
             return vis;
         }
         origin = origin + d * (best + 0.05);
+        max_t = max_t - (best + 0.05);
     }
     return vis;
 }
@@ -633,21 +692,122 @@ struct Lit {
     spec: vec3<f32>,
 };
 
+struct LightD {
+    pos: vec3<f32>,
+    radius: f32,
+    color: vec3<f32>,
+    intensity: f32,
+    dir: vec3<f32>,
+    kind: f32,
+    angle_deg: f32,
+    soft_deg: f32,
+}
+
+fn light_at(i: i32) -> LightD {
+    let b = i * 4;
+    let a = g_lights[b];
+    let c = g_lights[b + 1];
+    let d = g_lights[b + 2];
+    let e = g_lights[b + 3];
+    return LightD(a.xyz, a.w, c.xyz, c.w, d.xyz, d.w, e.x, e.y);
+}
+
+// Освещение поверхности (CPU ≡ render::lit_surface): солнце (1 или 3 луча по диску при soft>0)
+// и точечные/прожекторные источники. Все теневые лучи идут через ОДИН синтаксический вызов
+// sun_vis в одном цикле — иначе naga размножает инлайн и компиляция шейдера растёт до минут.
 fn lit_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, albedo: vec3<f32>, spec: f32, gloss: f32, emission: vec3<f32>) -> Lit {
     let sun = U.sun.xyz;
     let ndl = max(dot(n, sun), 0.0);
-    var vis = 0.0;
+    let soft = U.extra2.x;
+    var n_sun = 0;
     if (ndl > 0.0) {
-        vis = sun_vis(p + n * 0.05, sun);
+        if (soft > 1e-5) {
+            n_sun = 3;
+        } else {
+            n_sun = 1;
+        }
     }
-    let direct = U.sun_color.rgb * (U.sun.w * ndl * vis);
-    let amb = hemisphere(n);
+    var up = vec3<f32>(1.0, 0.0, 0.0);
+    if (abs(sun.y) < 0.95) {
+        up = vec3<f32>(0.0, 1.0, 0.0);
+    }
+    let sun_u = normalize(cross(sun, up));
+    let tsoft = tan(soft);
+    let pw = clamp(gloss, 1.0, 512.0);
+    let nl_ = i32(U.extra.x);
+    let o = p + n * 0.05;
+    var sun_acc = 0.0;
+    var ldir = vec3<f32>(0.0);
+    var lspec = vec3<f32>(0.0);
+    let niter = n_sun + nl_;
+    for (var it = 0; it < niter; it++) {
+        var sd = sun;
+        var smax = 1e5;
+        var lit_on = true;
+        if (it >= n_sun) {
+            let l = light_at(it - n_sun);
+            let vv = l.pos - p;
+            let d2 = dot(vv, vv);
+            let dist = sqrt(d2);
+            let ld = vv / max(dist, 1e-6);
+            let nl = max(dot(n, ld), 0.0);
+            if (dist <= 1e-3 || nl <= 0.0) {
+                lit_on = false;
+            } else {
+                var att = l.intensity / (1.0 + d2 / max(l.radius * l.radius, 1e-6));
+                if (l.kind > 0.5) {
+                    let cos_o = cos(radians(clamp(l.angle_deg, 0.0, 89.0)));
+                    let cos_i = cos(radians(clamp(l.angle_deg - max(l.soft_deg, 0.0), 0.0, 89.0)));
+                    att = att * sstep(cos_o, max(cos_i, cos_o + 1e-4), dot(-ld, l.dir));
+                }
+                if (att <= 1e-6) {
+                    lit_on = false;
+                }
+            }
+            sd = ld;
+            smax = dist - 0.05;
+        } else if (it > 0) {
+            let sg = select(1.0, -1.0, it == 2);
+            sd = normalize(sun + sun_u * (tsoft * sg));
+        }
+        var vis = 0.0;
+        if (lit_on) {
+            vis = sun_vis(o, sd, smax);
+        }
+        if (it < n_sun) {
+            sun_acc = sun_acc + vis;
+        } else if (vis > 0.0) {
+            let l = light_at(it - n_sun);
+            let vv = l.pos - p;
+            let d2 = dot(vv, vv);
+            let dist = sqrt(d2);
+            let ld = vv / dist;
+            let nl = max(dot(n, ld), 0.0);
+            var att = l.intensity / (1.0 + d2 / max(l.radius * l.radius, 1e-6));
+            if (l.kind > 0.5) {
+                let cos_o = cos(radians(clamp(l.angle_deg, 0.0, 89.0)));
+                let cos_i = cos(radians(clamp(l.angle_deg - max(l.soft_deg, 0.0), 0.0, 89.0)));
+                att = att * sstep(cos_o, max(cos_i, cos_o + 1e-4), dot(-ld, l.dir));
+            }
+            ldir = ldir + l.color * (att * nl * vis);
+            if (spec > 0.0) {
+                let hl = normalize(ld + (-rd));
+                lspec = lspec + l.color * (pow(max(dot(n, hl), 0.0), pw) * spec * 0.25 * att * vis);
+            }
+        }
+    }
+    var vis_sun = 0.0;
+    if (n_sun > 0) {
+        vis_sun = sun_acc * (1.0 / f32(n_sun));
+    }
+    let direct = U.sun_color.rgb * (U.sun.w * ndl * vis_sun);
+    let amb = ambient(n);
     let hv = normalize(sun + (-rd));
     var sp = 0.0;
-    if (spec > 0.0 && vis > 0.0) {
-        sp = pow(max(dot(n, hv), 0.0), clamp(gloss, 1.0, 512.0)) * spec * U.sun.w * 0.25;
+    if (spec > 0.0 && vis_sun > 0.0) {
+        sp = pow(max(dot(n, hv), 0.0), pw) * spec * U.sun.w * 0.25;
     }
-    return Lit(albedo * (direct + amb) + emission, U.sun_color.rgb * sp);
+    return Lit(albedo * (direct + ldir + amb) + emission, U.sun_color.rgb * sp + lspec);
 }
 
 fn shade_terrain(p: vec3<f32>, rd: vec3<f32>) -> Surf {
@@ -771,7 +931,7 @@ fn fog_terms(d: vec3<f32>, t: f32) -> FogT {
     }
     let tf = min(1.0 - exp(-density * t), 0.92);
     let hd = normalize(vec3<f32>(d.x, 0.035, d.z));
-    return FogT(tf, sky_radiance(hd));
+    return FogT(tf, bg(hd));
 }
 
 // Первичный луч + отражения (вода по Френелю; материалы с reflect) — итеративно, без рекурсии.
@@ -785,7 +945,7 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
     for (var step = 0; step < 5; step++) {
         let h = find_hit(o, d);
         if (h.kind == 0) {
-            return a + b * sky_radiance(d);
+            return a + b * bg(d);
         }
         let p = o + d * h.t;
         let ft = fog_terms(d, h.t);
@@ -807,7 +967,7 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
                 return a + b * vec3<f32>(0.02, 0.05, 0.07);
             }
             if (depth >= 2u) {
-                return a + b * sky_radiance(rdir);
+                return a + b * bg(rdir);
             }
             o = p + vec3<f32>(0.0, 0.05, 0.0);
             d = rdir;
@@ -836,7 +996,7 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
             let cos_i = clamp(abs(dot(d, sf.n)), 0.0, 1.0);
             let f0 = ((iorv - 1.0) / (iorv + 1.0)) * ((iorv - 1.0) / (iorv + 1.0));
             let fres = f0 + (1.0 - f0) * pow(1.0 - cos_i, 5.0);
-            let sky_r = sky_radiance(reflect(d, sf.n));
+            let sky_r = bg(reflect(d, sf.n));
             let surf = sf.base * op + sf.spec + sky_r * (fres * (1.0 - op));
             let layer_a = surf * (1.0 - ft.tf) + ft.fc * ft.tf;
             a = a + b * layer_a;
@@ -861,7 +1021,7 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
         d = sf.rdir;
         depth = depth + 1u;
     }
-    return a + b * sky_radiance(d);
+    return a + b * bg(d);
 }
 
 // ───────────────────────────── тонмаппинг и точка входа ─────────────────────────────

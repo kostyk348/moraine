@@ -17,7 +17,7 @@ use moraine::render::{RenderConfig, Totals};
 use moraine::scene::Scene;
 
 const SHADER: &str = include_str!("shader.wgsl");
-const UNIFORM_BYTES: usize = 16 * 16;
+const UNIFORM_BYTES: usize = 18 * 16;
 const WG: u32 = 64;
 
 // ── минимальный block_on: wgpu-фьючи на нативе резолвятся на месте ──
@@ -161,7 +161,7 @@ impl WgpuBackend {
             return Err("GPU: пустой кадр".into());
         }
 
-        // ── uniform 14×vec4 = 224 байта (раскладка — shader.wgsl::Params) ──
+        // ── uniform 18×vec4 = 288 байт (раскладка — shader.wgsl::Params) ──
         let t = &scene.terrain;
         let sky = &scene.sky;
         let sun = sky.sun_dir;
@@ -188,6 +188,37 @@ impl WgpuBackend {
         let tm = &scene.tmats;
         put4(&mut u, 14, [tm.snow_lo, tm.snow_hi, tm.rock_slope_lo, tm.rock_slope_hi]);
         put4(&mut u, 15, [tm.rock_rel_lo, tm.rock_rel_hi, 0.0, 0.0]);
+        let (env_w, env_h, has_env) = match &scene.env {
+            Some(e) => (e.w as f32, e.h as f32, 1.0f32),
+            None => (0.0, 0.0, 0.0),
+        };
+        put4(&mut u, 16, [scene.lights.len() as f32, env_w, env_h, has_env]);
+        put4(&mut u, 17, [scene.sun_soft_rad, 0.0, 0.0, 0.0]);
+
+        // ── источники света: 4 vec4 на свет (WP6) ──
+        let mut lights: Vec<f32> = Vec::with_capacity(scene.lights.len() * 16 + 16);
+        for l in &scene.lights {
+            lights.extend_from_slice(&[l.pos.x, l.pos.y, l.pos.z, l.radius]);
+            lights.extend_from_slice(&[l.color.x, l.color.y, l.color.z, l.intensity]);
+            match l.kind {
+                moraine::scene::LightKind::Point => {
+                    lights.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+                    lights.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+                }
+                moraine::scene::LightKind::Spot { dir, angle_deg, soft_deg } => {
+                    lights.extend_from_slice(&[dir.x, dir.y, dir.z, 1.0]);
+                    lights.extend_from_slice(&[angle_deg, soft_deg, 0.0, 0.0]);
+                }
+            }
+        }
+        if lights.is_empty() {
+            lights.extend_from_slice(&[0.0; 16]);
+        }
+        // ── env-карта: equirect RGB f32 (WP6) ──
+        let env_data: Vec<f32> = match &scene.env {
+            Some(e) => e.data.clone(),
+            None => vec![0.0; 3],
+        };
 
         // ── объекты: 3 vec4 на объект [c, kind],[r|half],[sin yaw, cos yaw, mat_idx, 0] ──
         let mut sph: Vec<f32> = Vec::with_capacity(scene.objects.len() * 12 + 12);
@@ -233,6 +264,8 @@ impl WgpuBackend {
         let s_buf = mk_buf("objects", as_bytes(&sph), storage);
         let m_buf = mk_buf("materials", as_bytes(&mats), storage);
         let u_buf = mk_buf("params", &u, storage | wgpu::BufferUsages::UNIFORM);
+        let l_buf = mk_buf("lights", as_bytes(&lights), storage);
+        let e_buf = mk_buf("env", as_bytes(&env_data), storage);
         let out_bytes = (w * h * 4) as u64;
         let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("out"),
@@ -257,6 +290,8 @@ impl WgpuBackend {
                 wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: m_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: l_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: e_buf.as_entire_binding() },
             ],
         });
 

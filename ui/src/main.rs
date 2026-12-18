@@ -27,7 +27,7 @@ use moraine::backend::{CpuBackend, RenderBackend};
 use moraine::math::V3;
 use moraine::render::{RenderConfig, Totals};
 use moraine::material::Material;
-use moraine::scene::{Object, SceneParams, Shape as ObjShape};
+use moraine::scene::{Light, LightKind, Object, SceneParams, Shape as ObjShape};
 use moraine::scene_doc::{CameraSpec, SceneDoc};
 use moraine_gpu::{probe, WgpuBackend};
 
@@ -566,6 +566,15 @@ impl MoraineApp {
             self.doc.params.sun_el_deg = v;
             changed = true;
         }
+        y += 36.0;
+
+        let mut v = self.doc.params.sun_soft_deg;
+        if slider(ui, p, &f, x, y, w, "soft", tr(self.lang, "soft"), &mut v, 0.0, 2.0, 0.0, |v| {
+            format!("{v:.2}°")
+        }) {
+            self.doc.params.sun_soft_deg = v;
+            changed = true;
+        }
         y += 42.0;
 
         y += section(p, &f, x, y, w, "02", tr(self.lang, "s02"));
@@ -851,7 +860,9 @@ impl MoraineApp {
         let mut changed = false;
 
         y += section(p, &f, x, y, w, "04", tr(self.lang, "objects"));
-        let n = self.doc.objects.len();
+        let n_obj = self.doc.objects.len();
+        let n_l = self.doc.params.lights.len();
+        let n = n_obj + n_l;
         let per_page = 5usize;
         let pages = ((n + per_page - 1) / per_page).max(1);
         if self.obj_page >= pages {
@@ -875,13 +886,22 @@ impl MoraineApp {
             } else if hov {
                 p.rect_filled(row, egui::CornerRadius::same(2), PANEL2);
             }
-            let o = &self.doc.objects[idx];
-            let (kind, dims) = match o.shape {
-                ObjShape::Sphere { r } => (tr(self.lang, "kindsphere"), format!("r {r:.1}")),
-                ObjShape::Box { half } => (
-                    tr(self.lang, "kindbox"),
-                    format!("{:.0}×{:.0}×{:.0} · {:.0}°", half.x, half.y, half.z, o.yaw_deg),
-                ),
+            let (kind, dims) = if idx < n_obj {
+                let o = &self.doc.objects[idx];
+                match o.shape {
+                    ObjShape::Sphere { r } => (tr(self.lang, "kindsphere"), format!("r {r:.1}")),
+                    ObjShape::Box { half } => (
+                        tr(self.lang, "kindbox"),
+                        format!("{:.0}×{:.0}×{:.0} · {:.0}°", half.x, half.y, half.z, o.yaw_deg),
+                    ),
+                }
+            } else {
+                let l = &self.doc.params.lights[idx - n_obj];
+                let knd = match l.kind {
+                    LightKind::Point => "kindpoint",
+                    LightKind::Spot { .. } => "kindspot",
+                };
+                (tr(self.lang, knd), format!("I {:.1} · r {:.0}", l.intensity, l.radius))
             };
             p.text(
                 pos2(row.left() + 6.0, row.top() + 2.0),
@@ -929,11 +949,12 @@ impl MoraineApp {
         );
         y += 22.0;
 
-        let bw = (w - 8.0) / 3.0;
+        let bw = (w - 12.0) / 4.0;
         let b1 = Rect::from_min_size(pos2(x, y), vec2(bw, 22.0));
         let b2 = Rect::from_min_size(pos2(x + bw + 4.0, y), vec2(bw, 22.0));
         let b3 = Rect::from_min_size(pos2(x + 2.0 * (bw + 4.0), y), vec2(bw, 22.0));
-        if chip(ui, p, &f, b1, "addsph", tr(self.lang, "addsphere"), false) && n < 64 {
+        let b4 = Rect::from_min_size(pos2(x + 3.0 * (bw + 4.0), y), vec2(bw, 22.0));
+        if chip(ui, p, &f, b1, "addsph", tr(self.lang, "addsphere"), false) && n_obj < 64 {
             let sea = self.doc.params.sea_level;
             let k = n as f32;
             let c = V3::new(450.0 + (k * 23.0) % 150.0, sea + 7.0, 905.0 - (k * 11.0) % 40.0);
@@ -946,7 +967,7 @@ impl MoraineApp {
             self.obj_page = self.sel_obj / per_page;
             changed = true;
         }
-        if chip(ui, p, &f, b2, "addbox", tr(self.lang, "addbox"), false) && n < 64 {
+        if chip(ui, p, &f, b2, "addbox", tr(self.lang, "addbox"), false) && n_obj < 64 {
             let sea = self.doc.params.sea_level;
             let k = n as f32;
             let c = V3::new(470.0 + (k * 17.0) % 120.0, sea + 7.0, 915.0 - (k * 9.0) % 30.0);
@@ -960,191 +981,290 @@ impl MoraineApp {
             self.obj_page = self.sel_obj / per_page;
             changed = true;
         }
-        if chip(ui, p, &f, b3, "delobj", tr(self.lang, "delobj"), false) && n > 0 {
-            self.doc.objects.remove(self.sel_obj.min(n - 1));
-            let m = self.doc.objects.len();
+        // четвёртая кнопка — новый прожектор (WP6); переставляем раскладку: +СФЕРА, +БОКС, +СВЕТ, ×УДАЛИТЬ
+        let bb1 = Rect::from_min_size(pos2(x, y), vec2(bw, 22.0));
+        let bb2 = Rect::from_min_size(pos2(x + bw + 4.0, y), vec2(bw, 22.0));
+        let bb3 = Rect::from_min_size(pos2(x + 2.0 * (bw + 4.0), y), vec2(bw, 22.0));
+        let bb4 = Rect::from_min_size(pos2(x + 3.0 * (bw + 4.0), y), vec2(bw, 22.0));
+        let _ = (bb1, bb2, b3, b4);
+        if chip(ui, p, &f, bb3, "addlight", tr(self.lang, "addlight"), false) && n_l < 32 {
+            let k = n_l as f32;
+            let pos = V3::new(
+                440.0 + (k * 37.0) % 140.0,
+                self.doc.params.sea_level + 46.0,
+                880.0 - (k * 23.0) % 50.0,
+            );
+            let t = V3::new(self.doc.camera.target[0], self.doc.camera.target[1], self.doc.camera.target[2]);
+            let dir = (t - pos).norm();
+            self.doc.params.lights.push(Light::spot(
+                pos, dir, 32.0, 12.0, V3::new(1.0, 0.82, 0.60), 8.0, 70.0,
+            ));
+            self.sel_obj = n_obj + self.doc.params.lights.len() - 1;
+            self.obj_page = self.sel_obj / per_page;
+            changed = true;
+        }
+        if chip(ui, p, &f, bb4, "delobj", tr(self.lang, "delobj"), false) && n > 0 {
+            if self.sel_obj >= n_obj {
+                let li = self.sel_obj - n_obj;
+                if li < n_l {
+                    self.doc.params.lights.remove(li);
+                }
+            } else {
+                self.doc.objects.remove(self.sel_obj.min(n_obj - 1));
+            }
+            let m = self.doc.objects.len() + self.doc.params.lights.len();
             self.sel_obj = if m == 0 { 0 } else { self.sel_obj.min(m - 1) };
             changed = true;
         }
         y += 28.0;
 
-        let tw = (w - 8.0) / 3.0;
-        let t1 = Rect::from_min_size(pos2(x, y), vec2(tw, 20.0));
-        let t2 = Rect::from_min_size(pos2(x + tw + 4.0, y), vec2(tw, 20.0));
-        let t3 = Rect::from_min_size(pos2(x + 2.0 * (tw + 4.0), y), vec2(tw, 20.0));
-        if seg(ui, p, &f, t1, tr(self.lang, "tabshape"), self.tab == EdTab::Shape) {
-            self.tab = EdTab::Shape;
-        }
-        if seg(ui, p, &f, t2, tr(self.lang, "tabmat"), self.tab == EdTab::Mat) {
-            self.tab = EdTab::Mat;
-        }
-        if seg(ui, p, &f, t3, tr(self.lang, "tabopt"), self.tab == EdTab::Opt) {
-            self.tab = EdTab::Opt;
-        }
-        y += 26.0;
-
-        if let Some(obj) = self.doc.objects.get_mut(self.sel_obj) {
-            match self.tab {
-                EdTab::Shape => {
-                    let mut v = obj.c.x;
-                    if slider(ui, p, &f, x, y, w, "objx", tr(self.lang, "objx"), &mut v, 0.0, 1024.0, 512.0, |v| format!("{v:.0}")) {
-                        obj.c.x = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = obj.c.z;
-                    if slider(ui, p, &f, x, y, w, "objz", tr(self.lang, "objz"), &mut v, 0.0, 1024.0, 900.0, |v| format!("{v:.0}")) {
-                        obj.c.z = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = obj.c.y;
-                    if slider(ui, p, &f, x, y, w, "objy", tr(self.lang, "objy"), &mut v, 0.0, 220.0, 20.0, |v| format!("{v:.1}")) {
-                        obj.c.y = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    match &mut obj.shape {
-                        ObjShape::Sphere { r } => {
-                            let mut v = *r;
-                            if slider(ui, p, &f, x, y, w, "objr", tr(self.lang, "objr"), &mut v, 0.5, 40.0, 9.0, |v| format!("{v:.1}")) {
-                                *r = v;
-                                changed = true;
-                            }
-                        }
-                        ObjShape::Box { half } => {
-                            let mut v = half.x;
-                            if slider(ui, p, &f, x, y, w, "objsx", tr(self.lang, "objsx"), &mut v, 0.5, 60.0, 9.0, |v| format!("{v:.1}")) {
-                                half.x = v;
-                                changed = true;
-                            }
-                            y += 34.0;
-                            let mut v = half.y;
-                            if slider(ui, p, &f, x, y, w, "objsy", tr(self.lang, "objsy"), &mut v, 0.5, 60.0, 6.0, |v| format!("{v:.1}")) {
-                                half.y = v;
-                                changed = true;
-                            }
-                            y += 34.0;
-                            let mut v = half.z;
-                            if slider(ui, p, &f, x, y, w, "objsz", tr(self.lang, "objsz"), &mut v, 0.5, 60.0, 7.0, |v| format!("{v:.1}")) {
-                                half.z = v;
-                                changed = true;
-                            }
-                            y += 34.0;
-                            let mut v = obj.yaw_deg;
-                            if slider(ui, p, &f, x, y, w, "objyaw", tr(self.lang, "objyaw"), &mut v, -180.0, 180.0, 0.0, |v| format!("{v:.0}°")) {
-                                obj.yaw_deg = v;
-                                changed = true;
-                            }
-                        }
-                    }
+        if self.sel_obj >= n_obj && n_l > 0 {
+            // Светильник (WP6): вместо вкладок ФОРМА/МАТЕРИАЛ/ОПТИКА — свойства источника света.
+            let li = (self.sel_obj - n_obj).min(n_l - 1);
+            let target = V3::new(
+                self.doc.camera.target[0],
+                self.doc.camera.target[1],
+                self.doc.camera.target[2],
+            );
+            if let Some(l) = self.doc.params.lights.get_mut(li) {
+                y += section(p, &f, x, y, w, "05", tr(self.lang, "light"));
+                let mut v = l.intensity;
+                if slider(ui, p, &f, x, y, w, "olint", tr(self.lang, "lint"), &mut v, 0.0, 40.0, 8.0, |v| format!("{v:.1}")) {
+                    l.intensity = v;
+                    changed = true;
                 }
-                EdTab::Mat => {
-                    let cw = (w - 3.0 * 3.0) / 4.0;
-                    let mut clicked: Option<usize> = None;
-                    for (i, pr) in MAT_PRESETS.iter().enumerate() {
-                        let cx = x + (i % 4) as f32 * (cw + 3.0);
-                        let cy = y + (i / 4) as f32 * 21.0;
-                        let rr = Rect::from_min_size(pos2(cx, cy), vec2(cw, 18.0));
-                        if chip(ui, p, &f, rr, pr.key, tr(self.lang, pr.key), false) {
-                            clicked = Some(i);
-                        }
-                    }
-                    if let Some(i) = clicked {
-                        obj.material = (MAT_PRESETS[i].make)();
-                        changed = true;
-                    }
-                    y += 2.0 * 21.0 + 2.0;
-                    let m = &mut obj.material;
-                    let mut v = m.albedo.x;
-                    if slider(ui, p, &f, x, y, w, "malbr", tr(self.lang, "malbr"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
-                        m.albedo.x = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.albedo.y;
-                    if slider(ui, p, &f, x, y, w, "malbg", tr(self.lang, "malbg"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
-                        m.albedo.y = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.albedo.z;
-                    if slider(ui, p, &f, x, y, w, "malbb", tr(self.lang, "malbb"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
-                        m.albedo.z = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.noise_amt;
-                    if slider(ui, p, &f, x, y, w, "mnoise", tr(self.lang, "mnoise"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
-                        m.noise_amt = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.bump;
-                    if slider(ui, p, &f, x, y, w, "mbump", tr(self.lang, "mbump"), &mut v, 0.0, 1.5, 0.60, |v| format!("{v:.2}")) {
-                        m.bump = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.spec;
-                    if slider(ui, p, &f, x, y, w, "mspec", tr(self.lang, "mspec"), &mut v, 0.0, 1.5, 0.25, |v| format!("{v:.2}")) {
-                        m.spec = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.gloss;
-                    if slider(ui, p, &f, x, y, w, "mgloss", tr(self.lang, "mgloss"), &mut v, 1.0, 256.0, 24.0, |v| format!("{v:.0}")) {
-                        m.gloss = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.reflect;
-                    if slider(ui, p, &f, x, y, w, "mrefl", tr(self.lang, "mrefl"), &mut v, 0.0, 1.0, 0.0, |v| format!("{v:.2}")) {
-                        m.reflect = v;
-                        changed = true;
-                    }
+                y += 34.0;
+                let mut v = l.radius;
+                if slider(ui, p, &f, x, y, w, "olrad", tr(self.lang, "lradius"), &mut v, 5.0, 300.0, 70.0, |v| format!("{v:.0}")) {
+                    l.radius = v;
+                    changed = true;
                 }
-                EdTab::Opt => {
-                    let m = &mut obj.material;
-                    let mut v = m.opacity;
-                    if slider(ui, p, &f, x, y, w, "mopac", tr(self.lang, "mopac"), &mut v, 0.0, 1.0, 1.0, |v| format!("{v:.2}")) {
-                        m.opacity = v;
-                        changed = true;
+                y += 34.0;
+                let mut v = l.color.x;
+                if slider(ui, p, &f, x, y, w, "olcr", tr(self.lang, "lcr"), &mut v, 0.0, 2.0, 1.0, |v| format!("{v:.2}")) {
+                    l.color.x = v;
+                    changed = true;
+                }
+                y += 34.0;
+                let mut v = l.color.y;
+                if slider(ui, p, &f, x, y, w, "olcg", tr(self.lang, "lcg"), &mut v, 0.0, 2.0, 0.82, |v| format!("{v:.2}")) {
+                    l.color.y = v;
+                    changed = true;
+                }
+                y += 34.0;
+                let mut v = l.color.z;
+                if slider(ui, p, &f, x, y, w, "olcb", tr(self.lang, "lcb"), &mut v, 0.0, 2.0, 0.60, |v| format!("{v:.2}")) {
+                    l.color.z = v;
+                    changed = true;
+                }
+                y += 34.0;
+                let (mut ang, mut soft) = match l.kind {
+                    LightKind::Point => (0.0f32, 12.0f32),
+                    LightKind::Spot { angle_deg, soft_deg, .. } => (angle_deg, soft_deg),
+                };
+                let mut v = ang;
+                let point_lbl = tr(self.lang, "lpoint");
+                if slider(ui, p, &f, x, y, w, "olang", tr(self.lang, "langle"), &mut v, 0.0, 80.0, 0.0, |v| {
+                    if v < 0.5 { point_lbl.to_string() } else { format!("{v:.0}°") }
+                }) {
+                    ang = v;
+                    if ang < 0.5 {
+                        l.kind = LightKind::Point;
+                    } else {
+                        let dir = (target - l.pos).norm();
+                        l.kind = LightKind::Spot { dir, angle_deg: ang, soft_deg: soft.min(ang) };
                     }
-                    y += 34.0;
-                    let mut v = m.ior;
-                    if slider(ui, p, &f, x, y, w, "mior", tr(self.lang, "mior"), &mut v, 1.0, 2.5, 1.5, |v| format!("{v:.2}")) {
-                        m.ior = v;
-                        changed = true;
+                    changed = true;
+                }
+                y += 34.0;
+                let mut v = soft;
+                if slider(ui, p, &f, x, y, w, "olsoft", tr(self.lang, "lsoft"), &mut v, 0.0, 40.0, 12.0, |v| format!("{v:.0}°")) {
+                    soft = v;
+                    if let LightKind::Spot { dir, angle_deg, .. } = l.kind {
+                        l.kind = LightKind::Spot { dir, angle_deg, soft_deg: soft.min(angle_deg) };
                     }
-                    y += 34.0;
-                    let mut v = m.emission.x;
-                    if slider(ui, p, &f, x, y, w, "memr", tr(self.lang, "memr"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
-                        m.emission.x = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.emission.y;
-                    if slider(ui, p, &f, x, y, w, "memg", tr(self.lang, "memg"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
-                        m.emission.y = v;
-                        changed = true;
-                    }
-                    y += 34.0;
-                    let mut v = m.emission.z;
-                    if slider(ui, p, &f, x, y, w, "memb", tr(self.lang, "memb"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
-                        m.emission.z = v;
-                        changed = true;
-                    }
+                    changed = true;
                 }
             }
         } else {
-            p.text(
-                pos2(x, y + 4.0),
-                Align2::LEFT_TOP,
-                tr(self.lang, "noobj"),
-                FontId::new(9.5, f.mono.clone()),
-                DIM,
-            );
+            let tw = (w - 8.0) / 3.0;
+            let t1 = Rect::from_min_size(pos2(x, y), vec2(tw, 20.0));
+            let t2 = Rect::from_min_size(pos2(x + tw + 4.0, y), vec2(tw, 20.0));
+            let t3 = Rect::from_min_size(pos2(x + 2.0 * (tw + 4.0), y), vec2(tw, 20.0));
+            if seg(ui, p, &f, t1, tr(self.lang, "tabshape"), self.tab == EdTab::Shape) {
+                self.tab = EdTab::Shape;
+            }
+            if seg(ui, p, &f, t2, tr(self.lang, "tabmat"), self.tab == EdTab::Mat) {
+                self.tab = EdTab::Mat;
+            }
+            if seg(ui, p, &f, t3, tr(self.lang, "tabopt"), self.tab == EdTab::Opt) {
+                self.tab = EdTab::Opt;
+            }
+            y += 26.0;
+
+            if let Some(obj) = self.doc.objects.get_mut(self.sel_obj) {
+                match self.tab {
+                    EdTab::Shape => {
+                        let mut v = obj.c.x;
+                        if slider(ui, p, &f, x, y, w, "objx", tr(self.lang, "objx"), &mut v, 0.0, 1024.0, 512.0, |v| format!("{v:.0}")) {
+                            obj.c.x = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = obj.c.z;
+                        if slider(ui, p, &f, x, y, w, "objz", tr(self.lang, "objz"), &mut v, 0.0, 1024.0, 900.0, |v| format!("{v:.0}")) {
+                            obj.c.z = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = obj.c.y;
+                        if slider(ui, p, &f, x, y, w, "objy", tr(self.lang, "objy"), &mut v, 0.0, 220.0, 20.0, |v| format!("{v:.1}")) {
+                            obj.c.y = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        match &mut obj.shape {
+                            ObjShape::Sphere { r } => {
+                                let mut v = *r;
+                                if slider(ui, p, &f, x, y, w, "objr", tr(self.lang, "objr"), &mut v, 0.5, 40.0, 9.0, |v| format!("{v:.1}")) {
+                                    *r = v;
+                                    changed = true;
+                                }
+                            }
+                            ObjShape::Box { half } => {
+                                let mut v = half.x;
+                                if slider(ui, p, &f, x, y, w, "objsx", tr(self.lang, "objsx"), &mut v, 0.5, 60.0, 9.0, |v| format!("{v:.1}")) {
+                                    half.x = v;
+                                    changed = true;
+                                }
+                                y += 34.0;
+                                let mut v = half.y;
+                                if slider(ui, p, &f, x, y, w, "objsy", tr(self.lang, "objsy"), &mut v, 0.5, 60.0, 6.0, |v| format!("{v:.1}")) {
+                                    half.y = v;
+                                    changed = true;
+                                }
+                                y += 34.0;
+                                let mut v = half.z;
+                                if slider(ui, p, &f, x, y, w, "objsz", tr(self.lang, "objsz"), &mut v, 0.5, 60.0, 7.0, |v| format!("{v:.1}")) {
+                                    half.z = v;
+                                    changed = true;
+                                }
+                                y += 34.0;
+                                let mut v = obj.yaw_deg;
+                                if slider(ui, p, &f, x, y, w, "objyaw", tr(self.lang, "objyaw"), &mut v, -180.0, 180.0, 0.0, |v| format!("{v:.0}°")) {
+                                    obj.yaw_deg = v;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    EdTab::Mat => {
+                        let cw = (w - 3.0 * 3.0) / 4.0;
+                        let mut clicked: Option<usize> = None;
+                        for (i, pr) in MAT_PRESETS.iter().enumerate() {
+                            let cx = x + (i % 4) as f32 * (cw + 3.0);
+                            let cy = y + (i / 4) as f32 * 21.0;
+                            let rr = Rect::from_min_size(pos2(cx, cy), vec2(cw, 18.0));
+                            if chip(ui, p, &f, rr, pr.key, tr(self.lang, pr.key), false) {
+                                clicked = Some(i);
+                            }
+                        }
+                        if let Some(i) = clicked {
+                            obj.material = (MAT_PRESETS[i].make)();
+                            changed = true;
+                        }
+                        y += 2.0 * 21.0 + 2.0;
+                        let m = &mut obj.material;
+                        let mut v = m.albedo.x;
+                        if slider(ui, p, &f, x, y, w, "malbr", tr(self.lang, "malbr"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                            m.albedo.x = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.albedo.y;
+                        if slider(ui, p, &f, x, y, w, "malbg", tr(self.lang, "malbg"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                            m.albedo.y = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.albedo.z;
+                        if slider(ui, p, &f, x, y, w, "malbb", tr(self.lang, "malbb"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                            m.albedo.z = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.noise_amt;
+                        if slider(ui, p, &f, x, y, w, "mnoise", tr(self.lang, "mnoise"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                            m.noise_amt = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.bump;
+                        if slider(ui, p, &f, x, y, w, "mbump", tr(self.lang, "mbump"), &mut v, 0.0, 1.5, 0.60, |v| format!("{v:.2}")) {
+                            m.bump = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.spec;
+                        if slider(ui, p, &f, x, y, w, "mspec", tr(self.lang, "mspec"), &mut v, 0.0, 1.5, 0.25, |v| format!("{v:.2}")) {
+                            m.spec = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.gloss;
+                        if slider(ui, p, &f, x, y, w, "mgloss", tr(self.lang, "mgloss"), &mut v, 1.0, 256.0, 24.0, |v| format!("{v:.0}")) {
+                            m.gloss = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.reflect;
+                        if slider(ui, p, &f, x, y, w, "mrefl", tr(self.lang, "mrefl"), &mut v, 0.0, 1.0, 0.0, |v| format!("{v:.2}")) {
+                            m.reflect = v;
+                            changed = true;
+                        }
+                    }
+                    EdTab::Opt => {
+                        let m = &mut obj.material;
+                        let mut v = m.opacity;
+                        if slider(ui, p, &f, x, y, w, "mopac", tr(self.lang, "mopac"), &mut v, 0.0, 1.0, 1.0, |v| format!("{v:.2}")) {
+                            m.opacity = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.ior;
+                        if slider(ui, p, &f, x, y, w, "mior", tr(self.lang, "mior"), &mut v, 1.0, 2.5, 1.5, |v| format!("{v:.2}")) {
+                            m.ior = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.emission.x;
+                        if slider(ui, p, &f, x, y, w, "memr", tr(self.lang, "memr"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                            m.emission.x = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.emission.y;
+                        if slider(ui, p, &f, x, y, w, "memg", tr(self.lang, "memg"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                            m.emission.y = v;
+                            changed = true;
+                        }
+                        y += 34.0;
+                        let mut v = m.emission.z;
+                        if slider(ui, p, &f, x, y, w, "memb", tr(self.lang, "memb"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                            m.emission.z = v;
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                p.text(
+                    pos2(x, y + 4.0),
+                    Align2::LEFT_TOP,
+                    tr(self.lang, "noobj"),
+                    FontId::new(9.5, f.mono.clone()),
+                    DIM,
+                );
+            }
         }
 
         if changed {
@@ -1627,6 +1747,19 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "memg" => if ru { "ЭМИССИЯ G" } else { "EMISSION G" },
         "memb" => if ru { "ЭМИССИЯ B" } else { "EMISSION B" },
         "glass" => if ru { "СТЕКЛО" } else { "GLASS" },
+        "soft" => if ru { "МЯГКОСТЬ" } else { "SUN SOFT" },
+        "light" => if ru { "СВЕТ" } else { "LIGHT" },
+        "lint" => if ru { "ЯРКОСТЬ" } else { "INTENSITY" },
+        "lradius" => if ru { "РАДИУС" } else { "RADIUS" },
+        "lcr" => if ru { "СВЕТ R" } else { "LIGHT R" },
+        "lcg" => if ru { "СВЕТ G" } else { "LIGHT G" },
+        "lcb" => if ru { "СВЕТ B" } else { "LIGHT B" },
+        "langle" => if ru { "УГОЛ" } else { "ANGLE" },
+        "lsoft" => if ru { "КРАЙ КОНУСА" } else { "CONE EDGE" },
+        "lpoint" => if ru { "ТОЧКА" } else { "POINT" },
+        "addlight" => if ru { "+ СВЕТ" } else { "+ LIGHT" },
+        "kindpoint" => if ru { "ТОЧЕЧНЫЙ" } else { "POINT" },
+        "kindspot" => if ru { "ПРОЖЕКТОР" } else { "SPOT" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },

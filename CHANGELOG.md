@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0 — 2026-12-18 (WP6: источники света, мягкие тени, HDRI/IBL, редактор света)
+
+### Ядро (`moraine`)
+- **Источники света (узел 25 → ✅)**: `Light` / `LightKind::{Point, Spot{dir, angle_deg, soft_deg}}`;
+  `Scene.lights` ≤32, `SceneParams.lights`; JSON v2 `"lights"` (строгий разбор, ошибки `lights[i].поле`).
+  Модель: `att = I/(1+d²/r²)`; конус прожектора ×smoothstep(cos angle, cos(angle−soft), dot(−L,dir));
+  диффуз `color·att·n·L·vis`; блик Блинна-Фонга `color·pow(n·h,gloss)·spec·0.25·att·vis`.
+- **Мягкие тени солнца (узел 13 → ✅)**: `SceneParams.sun_soft_deg` (0..5) / `Scene.sun_soft_rad`;
+  при >0 — 3 луча по диску (центр, ±soft в перпендикулярном базисе) и среднее; 0 — один жёсткий луч.
+- `sun_visibility(scene, o, d, max_t, acc)` — ограничение дистанции: тень лампы не перекрывается объектами за лампой.
+- **HDRI/IBL (узел 26 → ✅)**: `src/env.rs` `EnvMap` (equirect RGB f32, билинейно, CPU ≡ WGSL);
+  `hdr::read_pfm` и `hdr::read_exr` (публичные, с проверками границ); `bg(d)` заменяет небо в фоне/тумане/отражениях;
+  `ambient(n) = env(n′)·ambient`; при `env=None` путь прежний (default PNG байт-в-байт).
+- `SceneDoc.env_path` — поле `"env"` корня (путь .pfm/.exr), грузится в `SceneDoc::build`.
+
+### GPU (WGSL ≡ CPU)
+- Буферы `g_lights` (4 vec4/свет: `[pos,radius] [color,intensity] [dir,kind] [angle,soft,0,0]`),
+  `g_env` (equirect RGB f32); uniform 18×vec4: `extra=[light_count,env_w,env_h,has_env]`, `extra2=[sun_soft,0,0,0]`.
+- `sun_vis(o,d,max_t)`, `bg`/`ambient`/`env_sample`; **все теневые лучи в одном цикле с одним вызовом `sun_vis`** —
+  компиляция шейдера после WP6-оптимизации 90 с (до оптимизации размножение инлайна давало 6м46с).
+- Приёмка: default PASS (mean 0.007/255, 99.986 % ≤2); **`--wp6-demo`** (2 лампы + мягкое солнце 0.9° + env 64×32):
+  mean **0.011/255**, max 55, ≤2: **99.972 %** → PASS.
+
+### GUI (`moraine-ui`)
+- Смешанный outliner: объекты + светильники (ПРОЖЕКТОР/ТОЧЕЧНЫЙ), pager по общему списку; кнопка **`+ СВЕТ`**;
+  вкладка **СВЕТ** (ЯРКОСТЬ, РАДИУС, СВЕТ R/G/B, УГОЛ: 0 = ТОЧКА, КРАЙ КОНУСА); при выборе света вкладки ФОРМА/МАТЕРИАЛ/ОПТИКА скрыты.
+- Слайдер **МЯГКОСТЬ** солнца (0..2°) в секции 01 СОЛНЦЕ.
+
+### Проверено
+- Тесты ядра: **54/54** (+3 env, +3 scene_doc lights/env, +2 hdr readers в составе env; +4 render WP6: лампа, конус, мягкие тени, env).
+- Регресс default PNG 640×360×8 — **байт-в-байт** совпал с `docs/frame.png` (sun_soft=0, lights=[], env=None).
+- `--wp6-demo` CPU 640×360×8 — 2.8–4.6 с (3 теневых луча солнца + 2 лампы + env).
+
 ## 0.6.0 — 2026-12-18 (WP5: прозрачность/преломление, HDR EXR/PFM, DTE 18 режимов, вкладка ОПТИКА)
 
 ### Ядро (`moraine`)

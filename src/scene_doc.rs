@@ -24,7 +24,7 @@
 use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
-use crate::scene::{Object, Scene, SceneParams, Shape};
+use crate::scene::{Light, LightKind, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
 pub const MIN_VERSION: u32 = 1;
@@ -63,6 +63,8 @@ pub struct SceneDoc {
     pub camera: CameraSpec,
     pub params: SceneParams,
     pub objects: Vec<Object>,
+    /// Путь к карте окружения (.pfm/.exr) из поля корня `env`; грузится в `build`.
+    pub env_path: Option<String>,
 }
 
 impl SceneDoc {
@@ -73,13 +75,24 @@ impl SceneDoc {
             camera: CameraSpec::study07(),
             params: p.clone(),
             objects: p.default_objects(),
+            env_path: None,
         }
     }
 
-    /// Собрать Scene + Camera (aspect — от кадра).
+    /// Собрать Scene + Camera (aspect — от кадра). Если задан `env` и params.env пуст —
+    /// карта окружения читается здесь; ошибка чтения печатается и не валит сцену.
     pub fn build(&self, aspect: f32) -> (Scene, Camera) {
+        let mut p = self.params.clone();
+        if p.env.is_none() {
+            if let Some(path) = &self.env_path {
+                match crate::env::EnvMap::from_file(path) {
+                    Ok(e) => p.env = Some(std::sync::Arc::new(e)),
+                    Err(err) => eprintln!("moraine: env «{path}»: {err} — пропущено"),
+                }
+            }
+        }
         (
-            self.params.build_with_objects(self.objects.clone()),
+            p.build_with_objects(self.objects.clone()),
             self.camera.to_camera(aspect),
         )
     }
@@ -99,8 +112,8 @@ impl SceneDoc {
             self.camera.fov_y_deg
         ));
         s.push_str(&format!(
-            "  \"sky\": {{\"sun_az_deg\": {}, \"sun_el_deg\": {}, \"cloud_cover\": {}, \"fog\": {}, \"ambient\": {}, \"exposure\": {}}},\n",
-            p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure
+            "  \"sky\": {{\"sun_az_deg\": {}, \"sun_el_deg\": {}, \"cloud_cover\": {}, \"fog\": {}, \"ambient\": {}, \"exposure\": {}, \"sun_soft_deg\": {}}},\n",
+            p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure, p.sun_soft_deg
         ));
         s.push_str(&format!(
             "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {},\n    \"materials\": {{\"snow_line\": [{}, {}], \"rock_slope\": [{}, {}], \"rock_rel\": [{}, {}],\n",
@@ -139,7 +152,22 @@ impl SceneDoc {
         if !self.objects.is_empty() {
             s.push_str("\n  ");
         }
-        s.push_str("]\n}\n");
+        s.push(']');
+        if !p.lights.is_empty() {
+            s.push_str(",\n  \"lights\": [");
+            for (i, l) in p.lights.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("\n    ");
+                s.push_str(&light_json(l));
+            }
+            s.push_str("\n  ]");
+        }
+        if let Some(e) = &self.env_path {
+            s.push_str(&format!(",\n  \"env\": \"{}\"", esc(e)));
+        }
+        s.push_str("\n}\n");
         s
     }
 
@@ -156,9 +184,9 @@ impl SceneDoc {
         }
         let v2 = ver == 2.0;
         if v2 {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env"], "корень")?;
         } else {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env"], "корень")?;
         }
         let name = match get(o, "name") {
             Some(J::Str(s)) => s.clone(),
@@ -184,7 +212,7 @@ impl SceneDoc {
             let so = as_obj(sk, "sky")?;
             check_keys(
                 so,
-                &["sun_az_deg", "sun_el_deg", "cloud_cover", "fog", "ambient", "exposure"],
+                &["sun_az_deg", "sun_el_deg", "cloud_cover", "fog", "ambient", "exposure", "sun_soft_deg"],
                 "sky",
             )?;
             p.sun_az_deg = opt_num(so, "sun_az_deg", p.sun_az_deg, "sky")?;
@@ -193,6 +221,10 @@ impl SceneDoc {
             p.fog = opt_num(so, "fog", p.fog, "sky")?;
             p.ambient = opt_num(so, "ambient", p.ambient, "sky")?;
             p.exposure = opt_num(so, "exposure", p.exposure, "sky")?;
+            p.sun_soft_deg = opt_num(so, "sun_soft_deg", p.sun_soft_deg, "sky")?;
+            if !(0.0..=5.0).contains(&p.sun_soft_deg) {
+                return Err("sky.sun_soft_deg: нужно 0..5".to_string());
+            }
             if !(0.0..=1.0).contains(&p.cloud_cover) {
                 return Err("sky.cloud_cover: нужно 0..1".to_string());
             }
@@ -324,6 +356,26 @@ impl SceneDoc {
             objects = v;
         }
         p.terrain_dte = None;
+        let mut lights: Vec<Light> = Vec::new();
+        if v2 {
+            if let Some(ls) = get(o, "lights") {
+                let J::Arr(items) = ls else {
+                    return Err("lights: ожидался массив".to_string());
+                };
+                if items.len() > 32 {
+                    return Err(format!("lights: {} > 32", items.len()));
+                }
+                for (i, it) in items.iter().enumerate() {
+                    lights.push(parse_light(it, &format!("lights[{i}]"))?);
+                }
+            }
+        }
+        p.lights = lights;
+        let env_path = match get(o, "env") {
+            Some(J::Str(x)) => Some(x.clone()),
+            Some(_) => return Err("env: ожидалась строка (путь к .pfm/.exr)".to_string()),
+            None => None,
+        };
 
         if !cam_finite(&camera) {
             return Err("camera: нечисловые координаты".to_string());
@@ -333,7 +385,7 @@ impl SceneDoc {
                 return Err("objects: нечисловые координаты".to_string());
             }
         }
-        Ok(SceneDoc { name, camera, params: p, objects })
+        Ok(SceneDoc { name, camera, params: p, objects, env_path })
     }
 }
 
@@ -778,6 +830,82 @@ fn want_vec3(o: &[(String, J)], k: &str, ctx: &str) -> Result<[f32; 3], String> 
     }
 }
 
+
+fn light_json(l: &Light) -> String {
+    match l.kind {
+        LightKind::Point => format!(
+            "{{\"kind\": \"point\", \"pos\": [{}, {}, {}], \"color\": [{}, {}, {}], \"intensity\": {}, \"radius\": {}}}",
+            l.pos.x, l.pos.y, l.pos.z, l.color.x, l.color.y, l.color.z, l.intensity, l.radius
+        ),
+        LightKind::Spot { dir, angle_deg, soft_deg } => format!(
+            "{{\"kind\": \"spot\", \"pos\": [{}, {}, {}], \"dir\": [{}, {}, {}], \"angle_deg\": {}, \"soft_deg\": {}, \"color\": [{}, {}, {}], \"intensity\": {}, \"radius\": {}}}",
+            l.pos.x, l.pos.y, l.pos.z, dir.x, dir.y, dir.z, angle_deg, soft_deg,
+            l.color.x, l.color.y, l.color.z, l.intensity, l.radius
+        ),
+    }
+}
+
+/// Разбор одного источника света (WP6, узел 25). Ошибки — с путём lights[i].поле.
+fn parse_light(it: &J, ctx: &str) -> Result<Light, String> {
+    let oo = as_obj(it, ctx)?;
+    let kind = match get(oo, "kind") {
+        Some(J::Str(s)) => s.clone(),
+        Some(_) => return Err(format!("{ctx}.kind: ожидалась строка")),
+        None => return Err(format!("{ctx}.kind: поле обязательно")),
+    };
+    let pw = want_vec3(oo, "pos", ctx)?;
+    let pos = V3::new(pw[0], pw[1], pw[2]);
+    if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite()) {
+        return Err(format!("{ctx}.pos: нечисловые координаты"));
+    }
+    let color = match get(oo, "color") {
+        Some(_) => {
+            let c = want_vec3(oo, "color", ctx)?;
+            V3::new(c[0], c[1], c[2])
+        }
+        None => V3::new(1.0, 0.9, 0.75),
+    };
+    if !(color.x >= 0.0 && color.y >= 0.0 && color.z >= 0.0 && color.x.is_finite() && color.y.is_finite() && color.z.is_finite()) {
+        return Err(format!("{ctx}.color: нужно 3 числа >= 0"));
+    }
+    let intensity = opt_num(oo, "intensity", 8.0, ctx)?;
+    if !(0.0..=1.0e4).contains(&intensity) {
+        return Err(format!("{ctx}.intensity: нужно 0..10000"));
+    }
+    let radius = opt_num(oo, "radius", 60.0, ctx)?;
+    if !(radius > 0.0 && radius <= 1.0e5) {
+        return Err(format!("{ctx}.radius: нужно (0..100000]"));
+    }
+    match kind.as_str() {
+        "point" => {
+            check_keys(oo, &["kind", "pos", "color", "intensity", "radius"], ctx)?;
+            Ok(Light::point(pos, color, intensity, radius))
+        }
+        "spot" => {
+            check_keys(
+                oo,
+                &["kind", "pos", "dir", "angle_deg", "soft_deg", "color", "intensity", "radius"],
+                ctx,
+            )?;
+            let dw = want_vec3(oo, "dir", ctx)?;
+            let dv = V3::new(dw[0], dw[1], dw[2]);
+            if dv.len() < 1e-6 {
+                return Err(format!("{ctx}.dir: нулевой вектор"));
+            }
+            let angle_deg = want_num(oo, "angle_deg", ctx)?;
+            if !(1.0..=89.0).contains(&angle_deg) {
+                return Err(format!("{ctx}.angle_deg: нужно 1..89"));
+            }
+            let soft_deg = opt_num(oo, "soft_deg", 0.0, ctx)?;
+            if !(0.0..=angle_deg).contains(&soft_deg) {
+                return Err(format!("{ctx}.soft_deg: нужно 0..angle_deg"));
+            }
+            Ok(Light::spot(pos, dv, angle_deg, soft_deg, color, intensity, radius))
+        }
+        other => Err(format!("{ctx}.kind: ожидалось \"point\" или \"spot\", получено «{other}»")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,5 +1111,77 @@ mod tests {
         assert_eq!(doc.camera.to_camera(1.0).pos, V3::new(512.0, 84.0, 1120.0));
         assert_eq!(doc.objects.len(), 3);
         assert!((doc.objects[0].c.y - (p.sea_level + 5.0)).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod wp6_tests {
+    use super::*;
+
+    #[test]
+    fn lights_and_env_roundtrip() {
+        let mut p = SceneParams::default();
+        p.sun_soft_deg = 0.8;
+        p.lights = vec![
+            Light::point(V3::new(500.0, 70.0, 880.0), V3::new(1.0, 0.8, 0.55), 9.5, 55.0),
+            Light::spot(
+                V3::new(700.0, 120.0, 700.0),
+                V3::new(-0.3, -0.7, -0.65),
+                28.0,
+                8.0,
+                V3::new(0.6, 0.8, 1.0),
+                14.0,
+                140.0,
+            ),
+        ];
+        let mut doc = SceneDoc::from_params(&p);
+        doc.env_path = Some("maps/dusk.pfm".to_string());
+        let js = doc.to_json();
+        let back = SceneDoc::from_json(&js).expect("round-trip");
+        assert_eq!(doc, back);
+        assert_eq!(back.params.lights.len(), 2);
+        assert_eq!(back.params.sun_soft_deg, 0.8);
+        assert_eq!(back.env_path.as_deref(), Some("maps/dusk.pfm"));
+    }
+
+    #[test]
+    fn bad_lights_error_with_path() {
+        let base = |l: &str| {
+            format!(
+                r#"{{"version": 2, "objects": [], "lights": [{}]}}"#,
+                l
+            )
+        };
+        let cases: Vec<(String, &str)> = vec![
+            (base(r#"{"kind": "laser", "pos": [1,2,3]}"#), "lights[0].kind"),
+            (base(r#"{"kind": "spot", "pos": [1,2,3]}"#), "lights[0].dir"),
+            (base(r#"{"kind": "spot", "pos": [1,2,3], "dir": [0,0,0], "angle_deg": 20}"#), "lights[0].dir"),
+            (base(r#"{"kind": "spot", "pos": [1,2,3], "dir": [0,-1,0], "angle_deg": 0}"#), "lights[0].angle_deg"),
+            (base(r#"{"kind": "spot", "pos": [1,2,3], "dir": [0,-1,0], "angle_deg": 20, "soft_deg": 30}"#), "lights[0].soft_deg"),
+            (base(r#"{"kind": "point", "pos": [1,2,3], "radius": 0}"#), "lights[0].radius"),
+            (base(r#"{"kind": "point", "pos": [1,2,3], "intensity": -1}"#), "lights[0].intensity"),
+            (base(r#"{"kind": "point", "pos": [1,2,3], "wat": 1}"#), "неизвестное поле «wat»"),
+            (base(r#"{"kind": "point"}"#), "lights[0].pos"),
+        ];
+        for (js, want) in cases {
+            let err = SceneDoc::from_json(&js).expect_err(want).to_string();
+            assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
+        }
+        let err = SceneDoc::from_json(r#"{"version": 2, "sky": {"sun_soft_deg": 9}}"#).unwrap_err();
+        assert!(err.contains("sun_soft_deg"), "{err}");
+        let err = SceneDoc::from_json(r#"{"version": 2, "env": 5}"#).unwrap_err();
+        assert!(err.contains("env"), "{err}");
+    }
+
+    #[test]
+    fn default_doc_has_no_lights_and_soft_zero() {
+        let js = SceneDoc::from_params(&SceneParams::default()).to_json();
+        assert!(!js.contains("lights"));
+        assert!(!js.contains("env"));
+        assert!(js.contains("\"sun_soft_deg\": 0"));
+        let back = SceneDoc::from_json(&js).unwrap();
+        assert!(back.params.lights.is_empty());
+        assert!(back.params.sun_soft_deg == 0.0);
+        assert!(back.env_path.is_none());
     }
 }

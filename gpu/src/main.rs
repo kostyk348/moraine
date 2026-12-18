@@ -32,6 +32,7 @@ fn main() {
     let mut params = SceneParams::default();
     let mut mode = String::from("compare");
     let mut objects_demo = false;
+    let mut wp6_demo = false;
     let mut tol = 2u8;
     let mut min_pass = 0.99f64;
 
@@ -67,6 +68,7 @@ fn main() {
         match a {
             "--dry" => params.water = false,
             "--objects-demo" => objects_demo = true,
+            "--wp6-demo" => { objects_demo = true; wp6_demo = true; }
             "--help" | "-h" => {
                 println!(
                     "moraine-gpu — GPU-бэкенд Moraine (wgpu compute)\n\
@@ -77,6 +79,7 @@ fn main() {
                      --spp N                  сэмплов на пиксель (8)\n\
                      --terrain N --seed N --fog X --exposure X --dry\n\
                      --objects-demo           демо-объекты: бокс, золотой шар (reflect), стеклянный шар (opacity/ior), лавовый бокс (emission)\n\
+                     --wp6-demo               + объекты, точечный свет, прожектор, мягкое солнце 0.9°, env-карта 64×32\n\
                      --tol N                  допуск на пиксель в 1/255 (2)\n\
                      --min-pass F             минимальная доля пикселей в допуске (0.99)\n\
                      \n\
@@ -171,7 +174,31 @@ fn main() {
                 ior: 1.5,
             },
         ));
-        params.build_with_objects(objs)
+        let mut scene = params.clone().build_with_objects(objs);
+        if wp6_demo {
+            use moraine::scene::Light;
+            let mut p2 = params.clone();
+            p2.sun_soft_deg = 0.9;
+            let mut l1 = Light::point(V3::new(470.0, 58.0, 860.0), V3::new(1.0, 0.72, 0.42), 6.0, 70.0);
+            l1.radius = 70.0;
+            let l2 = Light::spot(
+                V3::new(560.0, 92.0, 950.0),
+                V3::new(-0.35, -0.8, -0.45),
+                34.0,
+                14.0,
+                V3::new(0.55, 0.8, 1.0),
+                9.0,
+                180.0,
+            );
+            p2.lights = vec![l1, l2];
+            p2.env = Some(std::sync::Arc::new(moraine::env::EnvMap::gradient(64, 32)));
+            scene = p2.build_with_objects(scene.objects.iter().map(|o| {
+                let mut c = o.clone();
+                c.mat_idx = 0;
+                c
+            }).collect());
+        }
+        scene
     } else {
         params.build()
     };

@@ -16,6 +16,7 @@
 pub mod backend;
 pub mod camera;
 pub mod dte;
+pub mod env;
 pub mod hdr;
 pub mod image;
 pub mod material;

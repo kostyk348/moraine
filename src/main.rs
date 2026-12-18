@@ -15,7 +15,7 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.6.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.7.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
            --out PATH         выходной файл: .png (frame.png), .ppm, .exr (HALF) или .pfm (f32) — HDR линейный (CPU)\n\
@@ -172,10 +172,8 @@ fn main() {
     }
 
     let aspect = w as f32 / h as f32;
-    let cam = doc.camera.to_camera(aspect);
-
     let t0 = Instant::now();
-    let scene = doc.params.build_with_objects(doc.objects.clone());
+    let (scene, cam) = doc.build(aspect);
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let cfg = RenderConfig {

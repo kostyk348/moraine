@@ -162,6 +162,170 @@ pub fn pfm_bytes(w: usize, h: usize, rgb: &[f32]) -> Result<Vec<u8>, String> {
 }
 
 /// Запись PFM-файла.
+/// Чтение PFM (цветной, scale<0 — little-endian, строки снизу вверх) → RGB f32 сверху вниз.
+/// Это парный читатель к `pfm_bytes` (нужен для env-карт и регрессионных тестов).
+pub fn read_pfm(b: &[u8]) -> Result<(usize, usize, Vec<f32>), String> {
+    if !b.starts_with(b"PF") {
+        return Err("pfm: ожидался PF".into());
+    }
+    let nl1 = b.iter().position(|&c| c == b'\n').ok_or("pfm: нет заголовка")?;
+    let rest = &b[nl1 + 1..];
+    let nl2 = rest.iter().position(|&c| c == b'\n').ok_or("pfm: нет размеров")?;
+    let dims = std::str::from_utf8(&rest[..nl2]).map_err(|_| "pfm: размеры не utf8")?;
+    let mut wh = dims.split_whitespace();
+    let w: usize = wh.next().and_then(|x| x.parse().ok()).ok_or("pfm: w")?;
+    let h: usize = wh.next().and_then(|x| x.parse().ok()).ok_or("pfm: h")?;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("pfm: размер {w}x{h} вне 1..8192"));
+    }
+    let rest2 = &rest[nl2 + 1..];
+    let nl3 = rest2.iter().position(|&c| c == b'\n').ok_or("pfm: нет scale")?;
+    let scale: f32 = std::str::from_utf8(&rest2[..nl3])
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .ok_or("pfm: scale не число")?;
+    if scale == 0.0 || !scale.is_finite() {
+        return Err("pfm: scale=0".into());
+    }
+    let body = &rest2[nl3 + 1..];
+    if body.len() != w * h * 12 {
+        return Err(format!("pfm: тело {} Б, ожидалось {}", body.len(), w * h * 12));
+    }
+    let le = scale < 0.0;
+    let cell = |k: usize| -> f32 {
+        let t = [body[k * 4], body[k * 4 + 1], body[k * 4 + 2], body[k * 4 + 3]];
+        if le { f32::from_le_bytes(t) } else { f32::from_be_bytes(t) }
+    };
+    let mut out = vec![0f32; w * h * 3];
+    let abs = scale.abs();
+    if abs != 1.0 {
+        // масштаб ≠ 1: значения умножаются на abs (стандарт PFM)
+    }
+    for fy in 0..h {
+        let y = h - 1 - fy; // в файле первая строка — нижняя
+        for x in 0..w {
+            for c in 0..3 {
+                out[(y * w + x) * 3 + c] = cell((fy * w + x) * 3 + c) * abs;
+            }
+        }
+    }
+    Ok((w, h, out))
+}
+
+/// Чтение EXR (подмножество Moraine: scanline, NO_COMPRESSION, B/G/R HALF) → RGB f32 сверху вниз.
+pub fn read_exr(b: &[u8]) -> Result<(usize, usize, Vec<f32>), String> {
+    if b.len() < 8 || b[..4] != [0x76, 0x2F, 0x31, 0x01] {
+        return Err("не EXR magic".into());
+    }
+    let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    if ver != 2 {
+        return Err(format!("version={ver}"));
+    }
+    let mut i = 8usize;
+    let mut dw = [0i32; 4];
+    let mut chans: Vec<(String, i32)> = Vec::new();
+    loop {
+        if i >= b.len() {
+            return Err("exr: обрыв заголовка".into());
+        }
+        if b[i] == 0 {
+            i += 1;
+            break;
+        }
+        let rd_str = |i: &mut usize| -> Result<String, String> {
+            let s = &b[*i..];
+            let z = s.iter().position(|&c| c == 0).ok_or("exr: нет нуля в строке")?;
+            let s = String::from_utf8(s[..z].to_vec()).map_err(|_| "exr: имя не utf8")?;
+            *i += z + 1;
+            Ok(s)
+        };
+        let name = rd_str(&mut i)?;
+        let _typ = rd_str(&mut i)?;
+        if i + 4 > b.len() {
+            return Err("exr: обрыв размера атрибута".into());
+        }
+        let size = u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        if i + size > b.len() {
+            return Err("exr: атрибут за границей файла".into());
+        }
+        let data = &b[i..i + size];
+        match name.as_str() {
+            "dataWindow" => {
+                for k in 0..4 {
+                    dw[k] = i32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
+                }
+            }
+            "channels" => {
+                let mut p = 0usize;
+                while p < data.len() && data[p] != 0 {
+                    let z = data[p..].iter().position(|&c| c == 0).ok_or("exr: chlist")?;
+                    let nm = String::from_utf8(data[p..p + z].to_vec()).map_err(|_| "exr: канал")?;
+                    p += z + 1;
+                    let pt = i32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+                    p += 4 + 4 + 8;
+                    chans.push((nm, pt));
+                }
+            }
+            _ => {}
+        }
+        i += size;
+    }
+    let w = (dw[2] - dw[0] + 1) as usize;
+    let h = (dw[3] - dw[1] + 1) as usize;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("exr: dataWindow {w}x{h}"));
+    }
+    if i + h * 8 > b.len() {
+        return Err("exr: обрыв таблицы смещений".into());
+    }
+    let mut offs = Vec::with_capacity(h);
+    for k in 0..h {
+        offs.push(u64::from_le_bytes(b[i + k * 8..i + k * 8 + 8].try_into().unwrap()) as usize);
+    }
+    let mut out = vec![0f32; w * h * 3];
+    let mut seen = vec![false; h];
+    for &off in &offs {
+        if off + 8 > b.len() {
+            return Err("exr: смещение за границей".into());
+        }
+        let yy = i32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        let sz = i32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+        let y = yy as usize;
+        if y >= h || seen[y] {
+            return Err(format!("exr: scanline y={yy} вне/дубль"));
+        }
+        if sz != w * chans.len() * 2 {
+            return Err(format!("exr: dataSize={sz}, ожидалось {}", w * chans.len() * 2));
+        }
+        if off + 8 + sz > b.len() {
+            return Err("exr: блок за границей".into());
+        }
+        seen[y] = true;
+        let mut p = off + 8;
+        for (nm, pt) in &chans {
+            if *pt != 1 {
+                return Err(format!("exr: канал {nm} pixel_type={pt}, ждали HALF"));
+            }
+            let ci = match nm.as_str() {
+                "R" => 0,
+                "G" => 1,
+                "B" => 2,
+                _ => return Err(format!("exr: лишний канал {nm}")),
+            };
+            for x in 0..w {
+                let hv = u16::from_le_bytes(b[p..p + 2].try_into().unwrap());
+                p += 2;
+                out[(y * w + x) * 3 + ci] = f16_to_f32(hv);
+            }
+        }
+    }
+    if seen.iter().any(|&v| !v) {
+        return Err("exr: не все scanline прочитаны".into());
+    }
+    Ok((w, h, out))
+}
+
 pub fn write_pfm(path: &str, w: usize, h: usize, rgb: &[f32]) -> Result<(), String> {
     let bytes = pfm_bytes(w, h, rgb)?;
     std::fs::write(path, &bytes).map_err(|e| format!("PFM: {path}: {e}"))
@@ -170,95 +334,6 @@ pub fn write_pfm(path: &str, w: usize, h: usize, rgb: &[f32]) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Минимальный декодер EXR (для проверки формата в тестах): заголовок + dataWindow +
-    /// таблица смещений + блоки scanline → f32.
-    fn decode_exr(b: &[u8]) -> Result<(usize, usize, Vec<f32>), String> {
-        if b.len() < 8 || b[..4] != [0x76, 0x2F, 0x31, 0x01] {
-            return Err("не EXR magic".into());
-        }
-        let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        if ver != 2 {
-            return Err(format!("version={ver}"));
-        }
-        let mut i = 8usize;
-        let mut dw = [0i32; 4];
-        let mut chans: Vec<(String, i32)> = Vec::new();
-        loop {
-            if b[i] == 0 {
-                i += 1;
-                break;
-            }
-            let rd_str = |i: &mut usize| -> String {
-                let s = &b[*i..];
-                let z = s.iter().position(|&c| c == 0).unwrap();
-                let s = String::from_utf8(s[..z].to_vec()).unwrap();
-                *i += z + 1;
-                s
-            };
-            let name = rd_str(&mut i);
-            let _typ = rd_str(&mut i);
-            let size = u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-            i += 4;
-            let data = &b[i..i + size];
-            match name.as_str() {
-                "dataWindow" => {
-                    for k in 0..4 {
-                        dw[k] = i32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
-                    }
-                }
-                "channels" => {
-                    let mut p = 0usize;
-                    while data[p] != 0 {
-                        let z = data[p..].iter().position(|&c| c == 0).unwrap();
-                        let nm = String::from_utf8(data[p..p + z].to_vec()).unwrap();
-                        p += z + 1;
-                        let pt = i32::from_le_bytes(data[p..p + 4].try_into().unwrap());
-                        p += 4 + 4 + 8; // pLinear+reserved, xSampling, ySampling
-                        chans.push((nm, pt));
-                    }
-                }
-                _ => {}
-            }
-            i += size;
-        }
-        let w = (dw[2] - dw[0] + 1) as usize;
-        let h = (dw[3] - dw[1] + 1) as usize;
-        // таблица смещений: h × u64 сразу после заголовка
-        let mut offs = Vec::with_capacity(h);
-        for k in 0..h {
-            offs.push(u64::from_le_bytes(b[i + k * 8..i + k * 8 + 8].try_into().unwrap()) as usize);
-        }
-        let mut out = vec![0f32; w * h * 3];
-        for (y, &off) in offs.iter().enumerate() {
-            let yy = i32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-            let sz = i32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
-            if yy as usize != y {
-                return Err(format!("порядок scanline: y={yy}, ожидалось {y}"));
-            }
-            if sz != w * chans.len() * 2 {
-                return Err(format!("dataSize={sz}"));
-            }
-            let mut p = off + 8;
-            for (nm, pt) in &chans {
-                if *pt != 1 {
-                    return Err(format!("канал {nm}: pixel_type={pt}, ждали HALF"));
-                }
-                let ci = match nm.as_str() {
-                    "R" => 0,
-                    "G" => 1,
-                    "B" => 2,
-                    _ => return Err(format!("лишний канал {nm}")),
-                };
-                for x in 0..w {
-                    let hv = u16::from_le_bytes(b[p..p + 2].try_into().unwrap());
-                    p += 2;
-                    out[(y * w + x) * 3 + ci] = f16_to_f32(hv);
-                }
-            }
-        }
-        Ok((w, h, out))
-    }
 
     #[test]
     fn f16_roundtrip_and_specials() {
@@ -304,7 +379,7 @@ mod tests {
         for nm in ["channels", "compression", "dataWindow", "displayWindow", "lineOrder", "pixelAspectRatio", "screenWindowCenter", "screenWindowWidth"] {
             assert!(has(nm), "нет атрибута {nm}");
         }
-        let (dw, dh, dec) = decode_exr(&b).expect("свой декодер обязан прочитать");
+        let (dw, dh, dec) = read_exr(&b).expect("свой декодер обязан прочитать");
         assert_eq!((dw, dh), (w, h));
         for (a, d) in rgb.iter().zip(dec.iter()) {
             assert!(((a - d).abs()) <= 1e-3 * a.abs().max(1.0), "a={a} d={d}");

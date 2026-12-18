@@ -2,7 +2,10 @@
 //! небо, объекты, материалы). Модуль собирает данные, но не рендерит; рендер знает сцену
 //! через эти поля. Слайдеры GUI и флаги CLI меняют только `SceneParams`/объекты.
 
+use std::sync::Arc;
+
 use crate::dte::DteGraph;
+use crate::env::EnvMap;
 use crate::material::TerrainMaterials;
 use crate::material::{Material, LAYER_GRASS, LAYER_ROCK, LAYER_SAND, LAYER_SNOW};
 use crate::math::{Ray, V3};
@@ -168,6 +171,48 @@ impl Object {
     }
 }
 
+/// Источник света (WP6, узел 25): точечный или прожектор.
+/// Затухание: intensity / (1 + d²/radius²); прожектор дополнительно умножает на
+/// smoothstep(cos(angle), cos(angle−soft), dot(−L, dir)).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Point,
+    Spot {
+        /// Единичный вектор, КУДА светит прожектор.
+        dir: V3,
+        /// Полуугол конуса, градусы (1..89).
+        angle_deg: f32,
+        /// Ширина мягкого края, градусы (0..angle).
+        soft_deg: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub pos: V3,
+    pub color: V3,
+    pub intensity: f32,
+    /// Радиус затухания (мировые единицы).
+    pub radius: f32,
+    pub kind: LightKind,
+}
+
+impl Light {
+    pub fn point(pos: V3, color: V3, intensity: f32, radius: f32) -> Self {
+        Light { pos, color, intensity, radius, kind: LightKind::Point }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn spot(pos: V3, dir: V3, angle_deg: f32, soft_deg: f32, color: V3, intensity: f32, radius: f32) -> Self {
+        Light {
+            pos,
+            color,
+            intensity,
+            radius,
+            kind: LightKind::Spot { dir: dir.norm(), angle_deg, soft_deg },
+        }
+    }
+}
+
 pub struct Scene {
     pub terrain: HeightField,
     pub water_y: Option<f32>,
@@ -179,6 +224,12 @@ pub struct Scene {
     /// Пороги смешения слоёв рельефа.
     pub tmats: TerrainMaterials,
     pub seed: u32,
+    /// Угловой радиус солнца в радианах (0 — жёсткие тени), WP6.
+    pub sun_soft_rad: f32,
+    /// Источники света кроме солнца (WP6).
+    pub lights: Vec<Light>,
+    /// Карта окружения HDRI (IBL, WP6); None — аналитическое небо.
+    pub env: Option<Arc<EnvMap>>,
 }
 
 /// Параметры сцены — то, что крутят слайдеры GUI и флаги CLI.
@@ -201,6 +252,12 @@ pub struct SceneParams {
     pub terrain_dte: Option<DteGraph>,
     /// Материалы слоёв рельефа и пороги их смешения (WP4).
     pub terrain_materials: TerrainMaterials,
+    /// Угловой радиус солнца (мягкость теней), градусы: 0 — жёсткие тени.
+    pub sun_soft_deg: f32,
+    /// Дополнительные источники света (до 32).
+    pub lights: Vec<Light>,
+    /// Карта окружения HDRI (equirect .pfm/.exr); None — аналитическое небо.
+    pub env: Option<Arc<EnvMap>>,
 }
 
 impl Default for SceneParams {
@@ -218,6 +275,9 @@ impl Default for SceneParams {
             ambient: 0.18,
             terrain_dte: None,
             terrain_materials: TerrainMaterials::default(),
+            sun_soft_deg: 0.0,
+            lights: Vec::new(),
+            env: None,
         }
     }
 }
@@ -278,6 +338,8 @@ impl SceneParams {
             o.mat_idx = materials.len();
             materials.push(o.material);
         }
+        let mut lights = self.lights.clone();
+        lights.truncate(32);
         Scene {
             terrain,
             water_y: if self.water { Some(sea) } else { None },
@@ -286,6 +348,9 @@ impl SceneParams {
             materials,
             tmats: tm,
             seed,
+            sun_soft_rad: self.sun_soft_deg.max(0.0).to_radians(),
+            lights,
+            env: self.env.clone(),
         }
     }
 

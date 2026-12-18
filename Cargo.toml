@@ -1,6 +1,6 @@
 [package]
 name = "moraine"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Moraine — clean-room procedural landscape renderer (Bryce-like). No code, assets or file-format internals from Bryce."
 license = "AGPL-3.0-or-later"

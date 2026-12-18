@@ -149,7 +149,7 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
     }
 
     match kind {
-        Hit::None => scene.sky.radiance(ray.d),
+        Hit::None => bg(scene, ray.d),
         Hit::Terrain => shade_terrain(scene, ray, best, depth, acc, cfg),
         Hit::Water => shade_water(scene, ray, best, depth, acc, cfg),
         Hit::Object(i) => shade_object(scene, &scene.objects[i], ray, best, n_geom, depth, acc, cfg),
@@ -168,20 +168,41 @@ fn refract_wgsl(e1: V3, e2: V3, eta: f32) -> V3 {
     e1 * eta - e2 * (eta * c + k.sqrt())
 }
 
+/// Цвет окружения по направлению: env-карта (IBL, узел 26) или аналитическое небо. CPU ≡ WGSL `bg`.
+fn bg(scene: &Scene, d: V3) -> V3 {
+    match &scene.env {
+        Some(e) => e.sample(d),
+        None => scene.sky.radiance(d),
+    }
+}
+
+/// Ambient: аналитическая полусфера или IBL-приближение env(n′)·ambient (CPU ≡ WGSL `ambient`).
+fn ambient(scene: &Scene, n: V3) -> V3 {
+    match &scene.env {
+        Some(e) => e.sample(V3::new(n.x, n.y.max(0.05), n.z).norm()) * scene.sky.ambient,
+        None => scene.sky.hemisphere(n),
+    }
+}
+
 /// Видимость солнца по направлению d: 1 — открыто, 0 — блокировано.
 /// Непрозрачные объекты и рельеф блокируют полностью; прозрачный объект (opacity<1)
 /// пропускает долю (1−opacity) — цепочка до 4 прозрачных пересечений (CPU ≡ WGSL `sun_vis`).
-fn sun_visibility(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> f32 {
+/// `max_t` ограничивает дистанцию (для точечных/прожекторных источников — расстояние до лампы).
+fn sun_visibility(scene: &Scene, o: V3, d: V3, max_t: f32, acc: &mut Acc) -> f32 {
     let mut vis = 1.0f32;
     let mut origin = o;
+    let mut max_t = max_t;
     for _ in 0..4 {
+        if max_t <= 0.05 {
+            return vis;
+        }
         acc.shadow += 1;
         let r = Ray { o: origin, d };
         let mut tc = TerrainCounters::default();
-        let t_terr_opt = scene.terrain.intersect(&r, 0.05, 1e5, &mut tc);
+        let t_terr_opt = scene.terrain.intersect(&r, 0.05, max_t, &mut tc);
         acc.blocks += tc.blocks;
         acc.cells += tc.cells;
-        let mut best = t_terr_opt.unwrap_or(f32::INFINITY);
+        let mut best = t_terr_opt.unwrap_or(max_t);
         let mut hit_obj: Option<usize> = None;
         for (i, ob) in scene.objects.iter().enumerate() {
             if let Some((t, _)) = ob.hit(&r, 0.05, best) {
@@ -200,6 +221,7 @@ fn sun_visibility(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> f32 {
                     return vis;
                 }
                 origin = origin + d * (best + 0.05);
+                max_t -= best + 0.05;
             }
             None => {
                 if t_terr_opt.is_some() {
@@ -212,9 +234,26 @@ fn sun_visibility(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> f32 {
     vis
 }
 
+/// Мягкая видимость солнца (узел 13, WP6): при `sun_soft_rad > 0` — 3 луча по диску
+/// (центр и ±soft в базисе, перпендикулярном солнцу); при 0 — один жёсткий луч. CPU ≡ WGSL `sun_vis_soft`.
+fn sun_visibility_soft(scene: &Scene, o: V3, acc: &mut Acc) -> f32 {
+    let sun = scene.sky.sun_dir;
+    let soft = scene.sun_soft_rad;
+    if soft <= 1e-5 {
+        return sun_visibility(scene, o, sun, 1e5, acc);
+    }
+    let up = if sun.y.abs() < 0.95 { V3::new(0.0, 1.0, 0.0) } else { V3::new(1.0, 0.0, 0.0) };
+    let u = sun.cross(up).norm();
+    let t = soft.tan();
+    let v0 = sun_visibility(scene, o, sun, 1e5, acc);
+    let v1 = sun_visibility(scene, o, (sun + u * t).norm(), 1e5, acc);
+    let v2 = sun_visibility(scene, o, (sun - u * t).norm(), 1e5, acc);
+    (v0 + v1 + v2) * (1.0 / 3.0)
+}
+
 /// Общая модель освещения поверхностей (CPU ≡ WGSL `lit_surface`):
-/// возвращает (base, spec): base = albedo·(солнце·тень + ambient) + emission;
-/// spec = блик Блинна-Фонга при видимом солнце. Туман не применяется — его добавляет вызывающий.
+/// возвращает (base, spec). base = albedo·(солнце·тень + Σ лампы + ambient) + emission;
+/// spec = солнечный блик + блики ламп (Блинна-Фонга, множитель 0.25). Туман не применяется.
 #[allow(clippy::too_many_arguments)]
 fn lit_surface(
     scene: &Scene,
@@ -231,17 +270,56 @@ fn lit_surface(
     let ndl = n.dot(sun).max(0.0);
     let mut vis = 0.0f32;
     if ndl > 0.0 {
-        vis = sun_visibility(scene, p + n * 0.05, sun, acc);
+        vis = sun_visibility_soft(scene, p + n * 0.05, acc);
     }
     let direct = scene.sky.sun_color * (scene.sky.sun_intensity * ndl * vis);
-    let amb = scene.sky.hemisphere(n);
+    // точечные и прожекторные источники (узел 25)
+    let mut l_direct = V3::new(0.0, 0.0, 0.0);
+    let mut l_spec = V3::new(0.0, 0.0, 0.0);
+    let pw = gloss.clamp(1.0, 512.0);
+    for l in &scene.lights {
+        let vv = l.pos - p;
+        let d2 = vv.dot(vv);
+        let dist = d2.sqrt();
+        if dist < 1e-3 {
+            continue;
+        }
+        let ld = vv * (1.0 / dist);
+        let nl = n.dot(ld).max(0.0);
+        if nl <= 0.0 {
+            continue;
+        }
+        let mut att = l.intensity / (1.0 + d2 / (l.radius * l.radius).max(1e-6));
+        if let crate::scene::LightKind::Spot { dir, angle_deg, soft_deg } = l.kind {
+            let cos_o = angle_deg.clamp(0.0, 89.0).to_radians().cos();
+            let cos_i = (angle_deg - soft_deg.max(0.0)).clamp(0.0, 89.0).to_radians().cos();
+            let c = (-ld).dot(dir);
+            att *= crate::math::smoothstep(cos_o, cos_i.max(cos_o + 1e-4), c);
+        }
+        if att <= 1e-6 {
+            continue;
+        }
+        let lv = sun_visibility(scene, p + n * 0.05, ld, dist - 0.05, acc);
+        if lv <= 0.0 {
+            continue;
+        }
+        l_direct = l_direct + l.color * (att * nl * lv);
+        if spec > 0.0 {
+            let hl = (ld + (-rd)).norm();
+            l_spec = l_spec + l.color * (n.dot(hl).max(0.0).powf(pw) * spec * 0.25 * att * lv);
+        }
+    }
+    let amb = ambient(scene, n);
     let hv = (sun + (-rd)).norm();
     let sp = if spec > 0.0 && vis > 0.0 {
-        n.dot(hv).max(0.0).powf(gloss.clamp(1.0, 512.0)) * spec * scene.sky.sun_intensity * 0.25
+        n.dot(hv).max(0.0).powf(pw) * spec * scene.sky.sun_intensity * 0.25
     } else {
         0.0
     };
-    (albedo.hadamard(direct + amb) + emission, scene.sky.sun_color * sp)
+    (
+        albedo.hadamard(direct + l_direct + amb) + emission,
+        scene.sky.sun_color * sp + l_spec,
+    )
 }
 
 fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, depth: u32, acc: &mut Acc, cfg: &RenderConfig) -> V3 {
@@ -336,7 +414,7 @@ fn shade_object(
         let cos_i = ray.d.dot(n).abs().clamp(0.0, 1.0);
         let f0 = ((ior - 1.0) / (ior + 1.0)).powi(2);
         let fres = f0 + (1.0 - f0) * (1.0 - cos_i).powi(5);
-        let sky_r = scene.sky.radiance(ray.d.reflect(n));
+        let sky_r = bg(scene, ray.d.reflect(n));
         col = base * op + sp + sky_r * (fres * (1.0 - op)) + behind * ((1.0 - op) * (1.0 - fres));
     } else if mat.reflect > 1e-3 && depth < 2 {
         let rdir = ray.d.reflect(n);
@@ -376,7 +454,7 @@ fn shade_water(
                 cfg,
             )
         } else {
-            scene.sky.radiance(rdir)
+            bg(scene, rdir)
         }
     } else {
         V3::new(0.02, 0.05, 0.07)
@@ -399,7 +477,7 @@ fn apply_fog(scene: &Scene, col: V3, d: V3, t: f32, cfg: &RenderConfig) -> V3 {
     let f = (1.0 - (-cfg.fog * t).exp()).min(0.92);
     // дымка — цвет неба у горизонта в этом азимуте
     let hd = V3::new(d.x, 0.035, d.z).norm();
-    let fc = scene.sky.radiance(hd);
+    let fc = bg(scene, hd);
     col.lerp(fc, f)
 }
 
@@ -414,4 +492,98 @@ fn aces(x: f32) -> f32 {
 fn tonemap(c: V3) -> [u8; 3] {
     let f = |v: f32| -> u8 { (aces(v).powf(1.0 / 2.2) * 255.0 + 0.5) as u8 };
     [f(c.x), f(c.y), f(c.z)]
+}
+
+#[cfg(test)]
+mod wp6_tests {
+    use super::*;
+    use crate::env::EnvMap;
+    use crate::scene::{Light, LightKind, SceneParams};
+    use std::sync::Arc;
+
+    fn cfg() -> RenderConfig {
+        RenderConfig { w: 48, h: 27, spp: 1, seed: 7, threads: 2, fog: 0.00025, exposure: 1.0 }
+    }
+
+    fn mean_lum(scene: &Scene, cam: &Camera) -> f64 {
+        let (rgb, _) = render(scene, cam, &cfg());
+        let mut s = 0u64;
+        for p in rgb.chunks(3) {
+            s += p[0] as u64 + p[1] as u64 + p[2] as u64;
+        }
+        s as f64 / rgb.len() as f64
+    }
+
+    fn cam() -> Camera {
+        let p = SceneParams::default();
+        let d = crate::scene_doc::SceneDoc::from_params(&p);
+        d.camera.to_camera(48.0 / 27.0)
+    }
+
+    #[test]
+    fn point_light_adds_light_to_scene() {
+        let base = mean_lum(&SceneParams::default().build(), &cam());
+        let mut p = SceneParams::default();
+        p.lights = vec![Light::point(V3::new(500.0, 60.0, 900.0), V3::new(1.0, 0.8, 0.5), 6.0, 80.0)];
+        let lit = mean_lum(&p.build(), &cam());
+        assert!(lit > base + 0.3, "лампа должна осветлить кадр: base={base:.2} lit={lit:.2}");
+        // свет с нулевой интенсивностью ничего не меняет
+        let mut p0 = SceneParams::default();
+        p0.lights = vec![Light::point(V3::new(500.0, 60.0, 900.0), V3::new(1.0, 0.8, 0.5), 0.0, 80.0)];
+        assert_eq!(mean_lum(&p0.build(), &cam()), base);
+    }
+
+    #[test]
+    fn spot_cone_is_directional() {
+        // прожектор над островом, луч вниз: светит; луч в небо: не светит (конус=0 вклада)
+        let base = mean_lum(&SceneParams::default().build(), &cam());
+        let mut down = SceneParams::default();
+        down.lights = vec![Light::spot(V3::new(500.0, 90.0, 900.0), V3::new(0.0, -1.0, 0.0), 25.0, 5.0, V3::new(1.0, 1.0, 1.0), 10.0, 120.0)];
+        let a = mean_lum(&down.build(), &cam());
+        assert!(a > base + 0.2, "луч вниз должен светить: {base:.2} → {a:.2}");
+        let mut up = down.clone();
+        up.lights = vec![Light::spot(V3::new(500.0, 90.0, 900.0), V3::new(0.0, 1.0, 0.0), 25.0, 5.0, V3::new(1.0, 1.0, 1.0), 10.0, 120.0)];
+        assert_eq!(mean_lum(&up.build(), &cam()), base, "луч в небо не должен ничего менять");
+        assert!(matches!(down.lights[0].kind, LightKind::Spot { .. }));
+    }
+
+    #[test]
+    fn sun_softness_changes_shadow_edge_only_slightly() {
+        let hard = SceneParams::default().build();
+        let mut p = SceneParams::default();
+        p.sun_soft_deg = 1.5;
+        let soft = p.build();
+        let (a, _) = render(&hard, &cam(), &cfg());
+        let (b, _) = render(&soft, &cam(), &cfg());
+        let diff: u32 = a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y) as u32).sum();
+        assert!(diff > 50, "мягкие тени должны менять кадр (сумма |Δ| = {diff})");
+        let ma: f64 = a.iter().map(|&v| v as f64).sum::<f64>() / a.len() as f64;
+        let mb: f64 = b.iter().map(|&v| v as f64).sum::<f64>() / b.len() as f64;
+        assert!((ma - mb).abs() < 1.2, "средняя яркость не должна скакать: {ma:.2} vs {mb:.2}");
+        // жёсткий путь детерминирован по построению: soft=0 — один луч
+        assert_eq!(hard.sun_soft_rad, 0.0);
+        assert!(soft.sun_soft_rad > 0.02);
+    }
+
+    #[test]
+    fn env_map_replaces_sky_background() {
+        let base_scene = SceneParams::default().build();
+        let mut p = SceneParams::default();
+        p.env = Some(Arc::new(EnvMap::gradient(16, 8)));
+        let env_scene = p.build();
+        // верхние строки кадра — небо: сравнение с аналитическим небом должно отличаться
+        let c = cam();
+        let cfg1 = RenderConfig { w: 48, h: 27, spp: 1, seed: 7, threads: 2, fog: 0.00025, exposure: 1.0 };
+        let (a, _) = render(&base_scene, &c, &cfg1);
+        let (b, _) = render(&env_scene, &c, &cfg1);
+        let top_n = 48 * 3;
+        let mut d = 0u64;
+        for i in 0..top_n * 3 {
+            d += a[i].abs_diff(b[i]) as u64;
+        }
+        assert!(d > 200, "env-карта должна заменить небо (Δ верхней полосы = {d})");
+        // и быть детерминированной
+        let (b2, _) = render(&env_scene, &c, &cfg1);
+        assert_eq!(b, b2);
+    }
 }
