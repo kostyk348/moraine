@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core-tests:
+    name: core tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test (zero-dependency core)
+        run: cargo test --release -p moraine
+      - name: cargo test (gpu host-side)
+        run: cargo test --release -p moraine-gpu --lib
+
+  build:
+    name: build ${{ matrix.name }}
+    needs: core-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            bin_ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            name: windows-x86_64
+            bin_ext: ".exe"
+            archive: zip
+          - os: macos-latest
+            name: macos-aarch64
+            bin_ext: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux GUI/wgpu system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxext-dev libxrender-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev
+      - name: Build workspace (release)
+        run: cargo build --release -p moraine -p moraine-gpu -p moraine-ui
+      - name: Smoke test CLI (no GPU)
+        shell: bash
+        run: |
+          ./target/release/moraine${{ matrix.bin_ext }} --help | head -1
+          ./target/release/moraine${{ matrix.bin_ext }} --out out/ci-smoke.png --w 96 --h 54 --spp 1 --terrain 32 --style toon
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          NAME="moraine-${{ matrix.name }}"
+          mkdir -p "dist/$NAME"
+          for b in moraine moraine-gpu moraine-ui; do
+            cp "target/release/${b}${{ matrix.bin_ext }}" "dist/$NAME/${b}${{ matrix.bin_ext }}"
+          done
+          cp LICENSE README.md "dist/$NAME/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moraine-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+      - name: Attach to GitHub Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
+          generate_release_notes: false

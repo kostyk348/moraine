@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.12.0 — 2026-12-18 (WP11: стилизации кадра, undo/redo, кроссплатформенный CI)
+
+### Ядро (`moraine`)
+- **`src/style.rs`**: 7 стилей-постобработок (`none/toon/posterize/noir/blueprint/grain/vignette`),
+  `Style::parse/name/key/next`, `apply()` — детерминированная O(w·h) функция от 8-битного RGB.
+- JSON-корень `"style"` (round-trip, строгие ошибки), CLI `--style NAME` (exit 2 на неизвестный),
+  обработка исключает `.exr/.pfm` (линейный HDR).
+
+### GUI (`moraine-ui`)
+- **Undo/redo**: авто-снимки с группировкой по паузе ≥0.4 с, стек 32, Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z,
+  тосты ОТМЕНЕНО/ПОВТОРЕНО.
+- Чип стиля в кадре (`СТИЛЬ: …`) — клик циклически меняет стиль; воркер применяет стиль к кадру,
+  полученному от CPU или GPU.
+
+### CI (`.github/workflows/ci.yml`)
+- Матрица ubuntu/windows/macos: тесты ядра и GPU-хоста; сборка 3 крейтов, smoke CLI, упаковка
+  zip/tar.gz, upload-artifact; на тегах `v*` — прикрепление архивов к GitHub Release.
+
+### Проверено
+- Тесты ядра: **76/76** (+5). CLI: 6 стилей → 6 разных SHA; `style: noir` из сцены сохраняется;
+  неизвестный стиль — exit 2; `cargo check -p moraine-ui` без ошибок/предупреждений.
+
 ## 0.11.0 — 2026-12-18 (WP10: Lattice/аффинные деформации)
 
 ### Ядро (`moraine`)

@@ -4,7 +4,7 @@
 
 ![Moraine Atelier — GPU](docs/ui-gpu.png)
 
-## Что это (v0.11.0)
+## Что это (v0.12.0)
 
 - **`moraine`** — ядро (Rust, **0 зависимостей**): процедурный рельеф (fBm + ridged, точное пересечение луча
   с билинейной поверхностью, 2-уровневый DDA, f32), небо с облаками, вода (Fresnel + отражение), тени, туман,
@@ -35,6 +35,10 @@
   - **Неявные объекты (WP9, узлы 17/18)**: **CSG** `kind:"csg"` (`union/subtract/intersect` двух примитивов
     sphere/box/cylinder) и **metaballs** (`metaballs[]`: шары + порог Σr²/d² + материал) — CPU-путь;
     GPU-бэкенд такие сцены отклоняет понятной ошибкой.
+  - **Стилизации кадра (WP11)**: `--style toon|posterize|noir|blueprint|grain|vignette` или `"style"` в сцене;
+    чип СТИЛЬ в GUI; в редакторе — **undo/redo** (Ctrl+Z / Ctrl+Y).
+  - **Кроссплатформенный CI**: `.github/workflows/ci.yml` — тесты и сборка под Linux/Windows/macOS,
+    архивы `moraine-<os>-*` в артефактах и в релизе по тегу `v*`.
   - **Lattice-деформации (WP10, узел 20)**: `"lattice": [[..],[..],[..]]` у sphere/box/cylinder —
     аффинное растяжение/скос/наклон (`p_local = L·(p−c)`, нормаль `Lᵀ·n`); CPU-путь, GPU отклоняет.
 - **`moraine-gpu`** — GPU-бэкенд (WP1): wgpu 30 compute + WGSL-порт рендера; приёмка против CPU-эталона:

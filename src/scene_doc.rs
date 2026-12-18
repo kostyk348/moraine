@@ -25,6 +25,7 @@ use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
 use crate::anim::{self, Key, Timeline};
+use crate::style::Style;
 use crate::scene::{Ball, BoolOp, CsgPrim, InstancesSpec, Lattice, MetaballGroup, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
@@ -70,6 +71,8 @@ pub struct SceneDoc {
     pub dem_path: Option<String>,
     /// Таймлайн анимации (WP8, узел 28): ключи камеры/солнца/экспозиции.
     pub timeline: Option<Timeline>,
+    /// Стиль-постобработка кадра (WP11); None — без стилизации.
+    pub style: Style,
 }
 
 impl SceneDoc {
@@ -83,6 +86,7 @@ impl SceneDoc {
             env_path: None,
             dem_path: None,
             timeline: None,
+            style: Style::None,
         }
     }
 
@@ -248,6 +252,9 @@ impl SceneDoc {
         if let Some(e) = &self.env_path {
             s.push_str(&format!(",\n  \"env\": \"{}\"", esc(e)));
         }
+        if self.style != Style::None {
+            s.push_str(&format!(",\n  \"style\": \"{}\"", self.style.name()));
+        }
         if !p.metaballs.is_empty() {
             s.push_str(",\n  \"metaballs\": [");
             for (i, g) in p.metaballs.iter().enumerate() {
@@ -287,9 +294,9 @@ impl SceneDoc {
         }
         let v2 = ver == 2.0;
         if v2 {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env", "timeline", "metaballs"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env", "timeline", "metaballs", "style"], "корень")?;
         } else {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env", "timeline", "metaballs"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env", "timeline", "metaballs", "style"], "корень")?;
         }
         let name = match get(o, "name") {
             Some(J::Str(s)) => s.clone(),
@@ -612,7 +619,14 @@ impl SceneDoc {
             Some(t) => Some(parse_timeline(t)?),
             None => None,
         };
-        Ok(SceneDoc { name, camera, params: p, objects, env_path, dem_path, timeline })
+        let style = match get(o, "style") {
+            Some(J::Str(x)) => Style::parse(x).ok_or_else(|| {
+                format!("style: неизвестный стиль «{x}» (none|toon|posterize|noir|blueprint|grain|vignette)")
+            })?,
+            Some(_) => return Err("style: ожидалась строка".to_string()),
+            None => Style::None,
+        };
+        Ok(SceneDoc { name, camera, params: p, objects, env_path, dem_path, timeline, style })
     }
 }
 
@@ -1984,5 +1998,27 @@ mod wp10_tests {
             let err = SceneDoc::from_json(&js).unwrap_err();
             assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wp11_tests {
+    use super::*;
+
+    #[test]
+    fn style_roundtrip_and_errors() {
+        let mut doc = SceneDoc::from_params(&SceneParams::default());
+        assert!(doc.to_json().contains("\"style\"") == false, "none не пишется");
+        for st in crate::style::ALL_STYLES.iter().skip(1) {
+            doc.style = *st;
+            let js = doc.to_json();
+            let back = SceneDoc::from_json(&js).unwrap_or_else(|e| panic!("{}: {e}", st.name()));
+            assert_eq!(back.style, *st);
+            assert_eq!(back, doc);
+        }
+        let err = SceneDoc::from_json(r#"{"version": 2, "style": "oil"}"#).unwrap_err();
+        assert!(err.contains("style") && err.contains("oil"), "{err}");
+        let err = SceneDoc::from_json(r#"{"version": 2, "style": 3}"#).unwrap_err();
+        assert!(err.contains("ожидалась строка"), "{err}");
     }
 }

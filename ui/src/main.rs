@@ -331,7 +331,10 @@ fn worker(ctx: egui::Context, rx: Receiver<Job>, tx: Sender<Done>) {
             backend: job.backend,
         };
         match res {
-            Ok((rgb, totals)) => {
+            Ok((mut rgb, totals)) => {
+                if job.doc.style != moraine::style::Style::None {
+                    moraine::style::apply(job.doc.style, job.w, job.h, &mut rgb);
+                }
                 done.rgb = rgb;
                 done.totals = totals;
                 if job.kind == JobKind::Full {
@@ -380,6 +383,11 @@ struct MoraineApp {
     last_dab: Option<(f32, f32)>,
     /// Текущее время таймлайна (сек), анимация сцены.
     time_cur: f32,
+    /// WP11: стек отмены/повтора и авто-снимки (серии движений = один шаг).
+    undo_stack: Vec<SceneDoc>,
+    redo_stack: Vec<SceneDoc>,
+    last_snap_doc: SceneDoc,
+    last_commit: Option<Instant>,
 }
 
 impl MoraineApp {
@@ -406,6 +414,10 @@ impl MoraineApp {
             .and_then(|txt| SceneDoc::from_json(&txt).ok())
             .unwrap_or_else(|| SceneDoc::from_params(&SceneParams::default()));
         MoraineApp {
+            last_snap_doc: doc.clone(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_commit: None,
             doc,
             fonts,
             tx,
@@ -792,6 +804,17 @@ impl MoraineApp {
             FontId::new(9.5, f.mono.clone()),
             if dot == EMBER { EMBER } else { MUTED },
         );
+        // WP11: чип стиля-постобработки (клик циклически меняет стиль кадра)
+        {
+            let srect = Rect::from_min_size(pos2(sx + 58.0, sy - 2.0), vec2(168.0, 15.0));
+            let slabel = format!("{}: {}", tr(self.lang, "style"), tr(self.lang, self.doc.style.key()));
+            if chip(ui, p, f, srect, "stylechip", &slabel, self.doc.style != moraine::style::Style::None) {
+                self.doc.style = self.doc.style.next();
+                self.presets_active = None;
+                self.auto_full = false;
+                self.dirty_since = Some(Instant::now());
+            }
+        }
 
         p.text(
             pos2(stage.right() - pad, sy),
@@ -1579,6 +1602,71 @@ impl eframe::App for MoraineApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        // WP11: undo/redo (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z) и авто-снимки состояния
+        let (mut want_undo, mut want_redo) = (false, false);
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    if modifiers.ctrl || modifiers.command {
+                        match key {
+                            egui::Key::Z => {
+                                if modifiers.shift {
+                                    want_redo = true;
+                                } else {
+                                    want_undo = true;
+                                }
+                            }
+                            egui::Key::Y => want_redo = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        if want_undo {
+            if let Some(prev) = self.undo_stack.pop() {
+                self.redo_stack.push(self.doc.clone());
+                if self.redo_stack.len() > 32 {
+                    self.redo_stack.remove(0);
+                }
+                self.doc = prev;
+                self.last_snap_doc = self.doc.clone();
+                self.last_commit = None;
+                self.presets_active = None;
+                self.auto_full = false;
+                self.dirty_since = Some(Instant::now());
+                self.toast = Some((tr(self.lang, "undone").to_string(), Instant::now()));
+            }
+        }
+        if want_redo {
+            if let Some(next) = self.redo_stack.pop() {
+                self.undo_stack.push(self.doc.clone());
+                if self.undo_stack.len() > 32 {
+                    self.undo_stack.remove(0);
+                }
+                self.doc = next;
+                self.last_snap_doc = self.doc.clone();
+                self.last_commit = None;
+                self.presets_active = None;
+                self.auto_full = false;
+                self.dirty_since = Some(Instant::now());
+                self.toast = Some((tr(self.lang, "redone").to_string(), Instant::now()));
+            }
+        }
+        // снимок до изменения: если документ отличается от снимка и прошло ≥0.4 с — запомнить шаг
+        if self.doc != self.last_snap_doc {
+            let ready = self.last_commit.map_or(true, |t| t.elapsed() >= Duration::from_millis(400));
+            if ready {
+                self.undo_stack.push(self.last_snap_doc.clone());
+                if self.undo_stack.len() > 32 {
+                    self.undo_stack.remove(0);
+                }
+                self.redo_stack.clear();
+                self.last_commit = Some(Instant::now());
+            }
+            self.last_snap_doc = self.doc.clone();
+        }
+
         while let Ok(d) = self.rx.try_recv() {
             self.on_done(&ctx, d);
         }
@@ -2004,6 +2092,16 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "csgunion" => if ru { "ОБЪЕДИНЕНИЕ" } else { "UNION" },
         "csgsub" => if ru { "ВЫЧИТАНИЕ" } else { "SUBTRACT" },
         "csgint" => if ru { "ПЕРЕСЕЧЕНИЕ" } else { "INTERSECT" },
+        "style" => if ru { "СТИЛЬ" } else { "STYLE" },
+        "st_none" => if ru { "БЕЗ" } else { "NONE" },
+        "st_toon" => if ru { "КОМИКС" } else { "TOON" },
+        "st_poster" => if ru { "ПОСТЕР" } else { "POSTER" },
+        "st_noir" => if ru { "НУАР" } else { "NOIR" },
+        "st_blue" => if ru { "ЧЕРТЁЖ" } else { "BLUEPRINT" },
+        "st_grain" => if ru { "ПЛЁНКА" } else { "GRAIN" },
+        "st_vig" => if ru { "ВИНЬЕТКА" } else { "VIGNETTE" },
+        "undone" => if ru { "ОТМЕНЕНО" } else { "UNDONE" },
+        "redone" => if ru { "ПОВТОРЕНО" } else { "REDONE" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },

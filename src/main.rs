@@ -16,7 +16,7 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.11.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.12.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
            --out PATH         выходной файл: .png (frame.png), .ppm, .exr (HALF) или .pfm (f32) — HDR линейный (CPU)\n\
@@ -27,6 +27,7 @@ fn print_help() {
            --time SEC          применить таймлайн сцены (timeline) на момент SEC\n\
            --export-obj PATH   экспорт сцены в Wavefront OBJ (рельеф + примитивы)\n\
            --export-dem PATH   экспорт рельефа в Esri ASCII grid (.asc)\n\
+           --style NAME        стиль-постобработка: toon|posterize|noir|blueprint|grain|vignette|none\n\
            --dte-terrain      рельеф из DTE-графа (WP3: 16-битная карта высот, канонический RIDGED FIELD)\n\
            --terrain N        сетка террейна N×N ячеек, 8..4096 (192)\n\
            --seed N           зерно процедурного рельефа и шума сэмплов (7)\n\
@@ -68,6 +69,7 @@ fn main() {
     let mut ov_exposure: Option<f32> = None;
     let mut ov_dry = false;
     let mut ov_dte = false;
+    let mut style_override: Option<moraine::style::Style> = None;
     let mut time_at: Option<f32> = None;
     let mut export_obj_path: Option<String> = None;
     let mut export_dem_path: Option<String> = None;
@@ -93,6 +95,7 @@ fn main() {
                 | "--time"
                 | "--export-obj"
                 | "--export-dem"
+                | "--style"
         );
         if needs_value {
             let Some(v) = args.get(i + 1) else {
@@ -124,6 +127,11 @@ fn main() {
                 }
                 "--export-obj" => export_obj_path = Some(v.clone()),
                 "--export-dem" => export_dem_path = Some(v.clone()),
+                "--style" => {
+                    style_override = Some(moraine::style::Style::parse(v).unwrap_or_else(|| {
+                        die(&format!("--style: неизвестный стиль «{v}» (none|toon|posterize|noir|blueprint|grain|vignette)"))
+                    }));
+                }
                 _ => unreachable!(),
             }
             i += 2;
@@ -184,6 +192,9 @@ fn main() {
             Ok(()) => println!("moraine: сцена сохранена → {path}"),
             Err(e) => die(&format!("--save-scene {path}: {e}")),
         }
+    }
+    if let Some(st) = style_override {
+        doc.style = st;
     }
     if let Some(t) = time_at {
         let Some(tl) = &doc.timeline else {
@@ -252,6 +263,7 @@ fn main() {
 
     let t1 = Instant::now();
     let mut rgb8: Vec<u8> = Vec::new();
+    let style_on = doc.style;
     let mut lin: Vec<f32> = Vec::new();
     let tot = if want_hdr {
         let (l, tot) = moraine::render::render_linear(&scene, &cam, &cfg);
@@ -272,6 +284,9 @@ fn main() {
     let render_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
+    if style_on != moraine::style::Style::None {
+        moraine::style::apply(style_on, w, h, &mut rgb8);
+    }
     let res = if is_exr {
         moraine::hdr::write_exr(&out, w, h, &lin)
     } else if is_pfm {
@@ -297,6 +312,9 @@ fn main() {
     let mray_s = mray / (render_ms / 1000.0).max(1e-9);
     let px = w * h;
     let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if doc.style != moraine::style::Style::None {
+        println!("moraine: стиль кадра — {}", doc.style.name());
+    }
     println!("moraine: {w}x{h} spp {spp} threads {threads} → render {render_ms:.1} ms");
     println!(
         "moraine: лучей {all_rays} ({mray:.2} Mray, {rays_per_px:.1} луч/пиксель, {mray_s:.2} Mray/s на {px} px)"

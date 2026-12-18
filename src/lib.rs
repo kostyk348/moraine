@@ -29,4 +29,5 @@ pub mod render;
 pub mod scene;
 pub mod scene_doc;
 pub mod sky;
+pub mod style;
 pub mod terrain;
