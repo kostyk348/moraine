@@ -24,6 +24,8 @@ pub enum Shape {
     Cylinder { r0: f32, r1: f32, h: f32 },
     /// Процедурная ель (WP7): h — высота; при сборке сцены разворачивается в ствол + 3 конуса.
     Tree { h: f32 },
+    /// CSG-объект (узел 17, WP9): булева операция над двумя выпуклыми примитивами (CPU-путь).
+    Csg { op: BoolOp, a: Box<CsgPrim>, b: Box<CsgPrim> },
 }
 
 /// Разброс копий объекта (узел 19, инстансы): count копий (1..=32), центр в c, смещения
@@ -33,6 +35,62 @@ pub struct InstancesSpec {
     pub count: u32,
     pub radius: f32,
     pub seed: u32,
+}
+
+/// Булева операция CSG (узел 17, WP9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+/// Примитив внутри CSG (выпуклое тело; вложенный CSG запрещён).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CsgShape {
+    Sphere { r: f32 },
+    Box { half: V3, yaw_deg: f32 },
+    Cylinder { r0: f32, r1: f32, h: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsgPrim {
+    pub c: V3,
+    pub shape: CsgShape,
+}
+
+impl CsgPrim {
+    pub fn sphere(c: V3, r: f32) -> Self {
+        CsgPrim { c, shape: CsgShape::Sphere { r } }
+    }
+    pub fn boxx(c: V3, half: V3, yaw_deg: f32) -> Self {
+        CsgPrim { c, shape: CsgShape::Box { half, yaw_deg } }
+    }
+    pub fn cylinder(c: V3, r0: f32, r1: f32, h: f32) -> Self {
+        CsgPrim { c, shape: CsgShape::Cylinder { r0, r1, h } }
+    }
+    pub fn bound_r(&self) -> f32 {
+        match self.shape {
+            CsgShape::Sphere { r } => r,
+            CsgShape::Box { half, .. } => half.len(),
+            CsgShape::Cylinder { r0, r1, h } => (r0.max(r1).powi(2) + h * h).sqrt(),
+        }
+    }
+}
+
+/// Шар метаболов (узел 18, WP9): центр и радиус влияния.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ball {
+    pub c: V3,
+    pub r: f32,
+}
+
+/// Группа метаболов: шары + порог изоповерхности (Σ r²/d² = threshold) + материал.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetaballGroup {
+    pub balls: Vec<Ball>,
+    pub material: Material,
+    pub threshold: f32,
 }
 
 /// Правка рельефа (узел 16, Terrain Editor): применяется в `HeightField::apply_edits`.
@@ -115,6 +173,18 @@ impl Object {
     pub fn cylinder(c: V3, r0: f32, r1: f32, h: f32, material: Material) -> Self {
         Object { c, shape: Shape::Cylinder { r0, r1, h }, yaw_deg: 0.0, material, mat_idx: 0, instances: None }
     }
+    /// CSG-объект: op(a, b) с одним материалом (CPU-путь; GPU-бэкенд такие сцены отклоняет).
+    pub fn csg(op: BoolOp, a: CsgPrim, b: CsgPrim, material: Material) -> Self {
+        Object {
+            c: V3::new(0.0, 0.0, 0.0),
+            shape: Shape::Csg { op, a: Box::new(a), b: Box::new(b) },
+            yaw_deg: 0.0,
+            material,
+            mat_idx: 0,
+            instances: None,
+        }
+    }
+
     /// Процедурная ель высотой h (разворачивается при сборке сцены).
     pub fn tree(c: V3, h: f32) -> Self {
         Object { c, shape: Shape::Tree { h }, yaw_deg: 0.0, material: Material::default(), mat_idx: 0, instances: None }
@@ -130,21 +200,29 @@ impl Object {
             Shape::Sphere { .. } => 2,
             Shape::Box { .. } => 4,
             Shape::Cylinder { .. } | Shape::Tree { .. } => 5,
+            Shape::Csg { .. } => 6,
         }
     }
     /// Габаритный радиус (для отбраковки/камеры).
     pub fn bound_r(&self) -> f32 {
+        if let Shape::Csg { a, b, .. } = &self.shape {
+            return a.bound_r().max(b.bound_r());
+        }
         match self.shape {
             Shape::Sphere { r } => r,
             Shape::Box { half } => half.len(),
             Shape::Cylinder { r0, r1, h } => (r0.max(r1).powi(2) + h * h).sqrt(),
             Shape::Tree { h } => h,
+            Shape::Csg { .. } => 0.0,
         }
     }
 
     /// Ближайшее пересечение луча с объектом в (tmin, tmax): (t, нормаль в точке входа).
     /// O(1): сфера — квадратное уравнение; бокс — slab-тест в локальной системе (поворот -yaw).
     pub fn hit(&self, ray: &Ray, tmin: f32, tmax: f32) -> Option<(f32, V3)> {
+        if let Shape::Csg { op, a, b } = &self.shape {
+            return crate::implicit::csg_hit(*op, a, b, ray, tmin, tmax);
+        }
         match self.shape {
             Shape::Sphere { r } => {
                 let oc = ray.o - self.c;
@@ -271,11 +349,18 @@ impl Object {
                 best
             }
             Shape::Tree { .. } => None,
+            Shape::Csg { .. } => None,
         }
     }
 
     /// Нормаль в точке p без возмущения (для сферы — радиальная; для бокса — по грани).
     pub fn normal_at(&self, p: V3) -> V3 {
+        if let Shape::Csg { a, b, .. } = &self.shape {
+            if crate::implicit::prim_sdf(a, p).abs() <= crate::implicit::prim_sdf(b, p).abs() {
+                return crate::implicit::prim_normal(a, p);
+            }
+            return crate::implicit::prim_normal(b, p);
+        }
         match self.shape {
             Shape::Sphere { .. } => (p - self.c).norm(),
             Shape::Cylinder { r0, r1, h } => {
@@ -290,6 +375,7 @@ impl Object {
                 }
             }
             Shape::Tree { .. } => V3::new(0.0, 1.0, 0.0),
+            Shape::Csg { .. } => V3::new(0.0, 1.0, 0.0),
             Shape::Box { half } => {
                 let yaw = self.yaw_deg.to_radians();
                 let (s, c) = (yaw.sin(), yaw.cos());
@@ -460,6 +546,8 @@ pub struct Scene {
     pub seed: u32,
     /// Угловой радиус солнца в радианах (0 — жёсткие тени), WP6.
     pub sun_soft_rad: f32,
+    /// Метаболы (узел 18, WP9): группы шаров с порогом и материалом (CPU-путь).
+    pub metaballs: Vec<MetaballGroup>,
     /// Источники света кроме солнца (WP6).
     pub lights: Vec<Light>,
     /// Карта окружения HDRI (IBL, WP6); None — аналитическое небо.
@@ -498,6 +586,8 @@ pub struct SceneParams {
     pub dem: Option<Arc<crate::exchange::DemGrid>>,
     /// Множитель высот DEM (метры на единицу сетки).
     pub dem_scale: f32,
+    /// Группы метаболов (узел 18, WP9); до 8 групп по 16 шаров.
+    pub metaballs: Vec<MetaballGroup>,
 }
 
 impl Default for SceneParams {
@@ -521,6 +611,7 @@ impl Default for SceneParams {
             terrain_edits: Vec::new(),
             dem: None,
             dem_scale: 1.0,
+            metaballs: Vec::new(),
         }
     }
 }
@@ -603,6 +694,15 @@ impl SceneParams {
         }
         let mut lights = self.lights.clone();
         lights.truncate(32);
+        let mut metaballs = self.metaballs.clone();
+        metaballs.truncate(8);
+        for g in &mut metaballs {
+            g.balls.truncate(16);
+            if !(g.threshold > 0.0) {
+                g.threshold = 1.0;
+            }
+        }
+        metaballs.retain(|g| !g.balls.is_empty());
         Scene {
             terrain,
             water_y: if self.water { Some(sea) } else { None },
@@ -612,6 +712,7 @@ impl SceneParams {
             tmats: tm,
             seed,
             sun_soft_rad: self.sun_soft_deg.max(0.0).to_radians(),
+            metaballs,
             lights,
             env: self.env.clone(),
         }

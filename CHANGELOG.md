@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.0 — 2026-12-18 (WP9: CSG/boolean и Metaballs)
+
+### Ядро (`moraine`)
+- **CSG (узел 17 → ✅)**: `BoolOp::{Union, Subtract, Intersect}`, `CsgShape`, `CsgPrim`, `Shape::Csg`, `Object::csg`;
+  `src/implicit.rs`: интервалы луча для sphere/box(yaw)/cylinder, операции над интервалами, `csg_hit` с выбором
+  границы по SDF и инверсией нормали B у Subtract.
+- **Metaballs (узел 18 → ✅)**: `Ball`, `MetaballGroup` (порог Σr²/d²), `Scene/SceneParams.metaballs`;
+  `metaball_hit` (охватывающая сфера, Ньютон с ограничением шага, бисекция), нормаль −∇field; шейдинг и тени
+  как у объектов (без стекла).
+- JSON v2: `kind:"csg"` (a/b — примитивы, вложенный csg запрещён), корневой `metaballs[]`; строгий разбор.
+- `render.rs`: `Hit::Metaball`; `sun_visibility` учитывает метаболы (opacity); `exchange`: CSG в OBJ пропускается.
+
+### GPU
+- `WgpuBackend::run` до инициализации GPU отклоняет сцены с CSG/metaballs понятной ошибкой (тест `rejects_csg_and_metaballs_before_gpu_init`);
+  WGSL не менялся, обычные сцены — как в v0.8.0.
+
+### GUI
+- Outliner показывает `CSG · ВЫЧИТАНИЕ/ОБЪЕДИНЕНИЕ/ПЕРЕСЕЧЕНИЕ` (RU/EN); вкладка ФОРМА для CSG пустая (правка в JSON).
+
+### Проверено
+- Тесты ядра: **70/70** (+4: implicit CSG/metaballs, scene_doc round-trip/ошибки); `moraine-gpu --lib`: 2/2.
+- `scenes/wp9-demo.moraine.json` (3 CSG + 3 метабола): CPU 640×360×8 — 2.75 с, кадр в норме.
+
 ## 0.9.0 — 2026-12-18 (WP8: OBJ/DEM-обмен, анимация/таймлайн)
 
 ### Ядро (`moraine`)

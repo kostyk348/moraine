@@ -25,7 +25,7 @@ use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
 use crate::anim::{self, Key, Timeline};
-use crate::scene::{InstancesSpec, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
+use crate::scene::{Ball, BoolOp, CsgPrim, InstancesSpec, MetaballGroup, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
 pub const MIN_VERSION: u32 = 1;
@@ -218,6 +218,16 @@ impl SceneDoc {
                         o.c.x, o.c.y, o.c.z, h, inst_json(o)
                     ));
                 }
+                Shape::Csg { op, ref a, ref b } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"csg\", \"op\": \"{}\", \"a\": {}, \"b\": {}, \"material\": {}{}}}",
+                        op_str(op),
+                        prim_json(a),
+                        prim_json(b),
+                        mat_json(&o.material),
+                        inst_json(o)
+                    ));
+                }
             }
         }
         if !self.objects.is_empty() {
@@ -237,6 +247,17 @@ impl SceneDoc {
         }
         if let Some(e) = &self.env_path {
             s.push_str(&format!(",\n  \"env\": \"{}\"", esc(e)));
+        }
+        if !p.metaballs.is_empty() {
+            s.push_str(",\n  \"metaballs\": [");
+            for (i, g) in p.metaballs.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("\n    ");
+                s.push_str(&metaball_json(g));
+            }
+            s.push_str("\n  ]");
         }
         if let Some(tl) = &self.timeline {
             s.push_str(&format!(",\n  \"timeline\": {{\"duration\": {}, \"keys\": [", tl.duration));
@@ -266,9 +287,9 @@ impl SceneDoc {
         }
         let v2 = ver == 2.0;
         if v2 {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env", "timeline"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env", "timeline", "metaballs"], "корень")?;
         } else {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env", "timeline"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env", "timeline", "metaballs"], "корень")?;
         }
         let name = match get(o, "name") {
             Some(J::Str(s)) => s.clone(),
@@ -470,9 +491,41 @@ impl SceneDoc {
                             ob.instances = parse_instances(oo, &ctx)?;
                             v.push(ob);
                         }
+                        "csg" => {
+                            check_keys(oo, &["kind", "op", "a", "b", "material", "instances"], &ctx)?;
+                            let op = match get(oo, "op") {
+                                Some(J::Str(s)) => match s.as_str() {
+                                    "union" => BoolOp::Union,
+                                    "subtract" => BoolOp::Subtract,
+                                    "intersect" => BoolOp::Intersect,
+                                    other => {
+                                        return Err(format!(
+                                            "{ctx}.op: ожидалось \"union\"|\"subtract\"|\"intersect\", получено «{other}»"
+                                        ))
+                                    }
+                                },
+                                Some(_) => return Err(format!("{ctx}.op: ожидалась строка")),
+                                None => return Err(format!("{ctx}.op: поле обязательно")),
+                            };
+                            let a = match get(oo, "a") {
+                                Some(x) => parse_csg_prim(x, &format!("{ctx}.a"))?,
+                                None => return Err(format!("{ctx}.a: поле обязательно")),
+                            };
+                            let b = match get(oo, "b") {
+                                Some(x) => parse_csg_prim(x, &format!("{ctx}.b"))?,
+                                None => return Err(format!("{ctx}.b: поле обязательно")),
+                            };
+                            let mat = match get(oo, "material") {
+                                Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+                                None => Material::default(),
+                            };
+                            let mut ob = Object::csg(op, a, b, mat);
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
+                        }
                         other => {
                             return Err(format!(
-                                "{ctx}.kind: ожидалось \"sphere\", \"box\", \"cylinder\" или \"tree\", получено «{other}»"
+                                "{ctx}.kind: ожидалось \"sphere\", \"box\", \"cylinder\", \"tree\" или \"csg\", получено «{other}»"
                             ));
                         }
                     }
@@ -522,6 +575,22 @@ impl SceneDoc {
             }
         }
         p.lights = lights;
+        let mut metas: Vec<MetaballGroup> = Vec::new();
+        if let Some(ms) = get(o, "metaballs") {
+            if !v2 {
+                return Err("metaballs: поле появилось в версии 2 (у файла version 1)".to_string());
+            }
+            let J::Arr(items) = ms else {
+                return Err("metaballs: ожидался массив".to_string());
+            };
+            if items.len() > 8 {
+                return Err(format!("metaballs: {} > 8", items.len()));
+            }
+            for (i, it) in items.iter().enumerate() {
+                metas.push(parse_metaball(it, &format!("metaballs[{i}]"))?);
+            }
+        }
+        p.metaballs = metas;
         let env_path = match get(o, "env") {
             Some(J::Str(x)) => Some(x.clone()),
             Some(_) => return Err("env: ожидалась строка (путь к .pfm/.exr)".to_string()),
@@ -1071,6 +1140,145 @@ fn parse_edit(it: &J, ctx: &str) -> Result<TerrainEdit, String> {
         }
         other => Err(format!("{ctx}.op: ожидалось \"raise\" или \"flatten\", получено «{other}»")),
     }
+}
+
+fn op_str(op: BoolOp) -> &'static str {
+    match op {
+        BoolOp::Union => "union",
+        BoolOp::Subtract => "subtract",
+        BoolOp::Intersect => "intersect",
+    }
+}
+
+fn prim_json(p: &CsgPrim) -> String {
+    match p.shape {
+        crate::scene::CsgShape::Sphere { r } => format!(
+            "{{\"shape\": \"sphere\", \"center\": [{}, {}, {}], \"r\": {r}}}",
+            p.c.x, p.c.y, p.c.z
+        ),
+        crate::scene::CsgShape::Box { half, yaw_deg } => format!(
+            "{{\"shape\": \"box\", \"center\": [{}, {}, {}], \"size\": [{}, {}, {}], \"yaw_deg\": {yaw_deg}}}",
+            p.c.x, p.c.y, p.c.z, half.x, half.y, half.z
+        ),
+        crate::scene::CsgShape::Cylinder { r0, r1, h } => format!(
+            "{{\"shape\": \"cylinder\", \"center\": [{}, {}, {}], \"r0\": {r0}, \"r1\": {r1}, \"h\": {h}}}",
+            p.c.x, p.c.y, p.c.z
+        ),
+    }
+}
+
+/// Примитив CSG (`a`/`b`): только sphere/box/cylinder, вложенный csg запрещён.
+fn parse_csg_prim(it: &J, ctx: &str) -> Result<CsgPrim, String> {
+    let oo = as_obj(it, ctx)?;
+    let shape = match get(oo, "shape") {
+        Some(J::Str(s)) => s.clone(),
+        Some(_) => return Err(format!("{ctx}.shape: ожидалась строка")),
+        None => return Err(format!("{ctx}.shape: поле обязательно")),
+    };
+    match shape.as_str() {
+        "sphere" => {
+            check_keys(oo, &["shape", "center", "r"], ctx)?;
+            let c = want_vec3(oo, "center", ctx)?;
+            let r = want_num(oo, "r", ctx)?;
+            if !(r > 0.0 && r.is_finite()) {
+                return Err(format!("{ctx}.r: радиус должен быть > 0"));
+            }
+            Ok(CsgPrim::sphere(V3::new(c[0], c[1], c[2]), r))
+        }
+        "box" => {
+            check_keys(oo, &["shape", "center", "size", "yaw_deg"], ctx)?;
+            let c = want_vec3(oo, "center", ctx)?;
+            let sz = want_vec3(oo, "size", ctx)?;
+            if sz.iter().any(|v| !(*v > 0.0 && v.is_finite())) {
+                return Err(format!("{ctx}.size: полуразмеры должны быть > 0"));
+            }
+            let yaw = opt_num(oo, "yaw_deg", 0.0, ctx)?;
+            if !yaw.is_finite() {
+                return Err(format!("{ctx}.yaw_deg: не число"));
+            }
+            Ok(CsgPrim::boxx(V3::new(c[0], c[1], c[2]), V3::new(sz[0], sz[1], sz[2]), yaw))
+        }
+        "cylinder" => {
+            check_keys(oo, &["shape", "center", "r0", "r1", "h"], ctx)?;
+            let c = want_vec3(oo, "center", ctx)?;
+            let r0 = want_num(oo, "r0", ctx)?;
+            let r1 = want_num(oo, "r1", ctx)?;
+            let h = want_num(oo, "h", ctx)?;
+            if !(r0 >= 0.0 && r1 >= 0.0 && r0.is_finite() && r1.is_finite()) {
+                return Err(format!("{ctx}.r0/r1: радиусы должны быть >= 0"));
+            }
+            if !(r0 > 0.0 || r1 > 0.0) {
+                return Err(format!("{ctx}: оба радиуса нулевые"));
+            }
+            if !(h > 0.0 && h.is_finite()) {
+                return Err(format!("{ctx}.h: высота должна быть > 0"));
+            }
+            Ok(CsgPrim::cylinder(V3::new(c[0], c[1], c[2]), r0, r1, h))
+        }
+        "csg" => Err(format!("{ctx}.shape: вложенный csg запрещён (только sphere/box/cylinder)")),
+        other => Err(format!(
+            "{ctx}.shape: ожидалось \"sphere\"|\"box\"|\"cylinder\", получено «{other}»"
+        )),
+    }
+}
+
+fn metaball_json(g: &MetaballGroup) -> String {
+    let balls: Vec<String> = g
+        .balls
+        .iter()
+        .map(|b| format!("[{}, {}, {}, {}]", b.c.x, b.c.y, b.c.z, b.r))
+        .collect();
+    format!(
+        "{{\"threshold\": {}, \"material\": {}, \"balls\": [{}]}}",
+        g.threshold,
+        mat_json(&g.material),
+        balls.join(", ")
+    )
+}
+
+/// Группа метаболов (узел 18, WP9): threshold 0.05..100, 1..16 шаров [x,y,z,r], material?
+fn parse_metaball(it: &J, ctx: &str) -> Result<MetaballGroup, String> {
+    let oo = as_obj(it, ctx)?;
+    check_keys(oo, &["threshold", "material", "balls"], ctx)?;
+    let threshold = opt_num(oo, "threshold", 1.0, ctx)?;
+    if !(0.05..=100.0).contains(&threshold) {
+        return Err(format!("{ctx}.threshold: нужно 0.05..100"));
+    }
+    let material = match get(oo, "material") {
+        Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+        None => Material::default(),
+    };
+    let Some(J::Arr(items)) = get(oo, "balls") else {
+        return Err(format!("{ctx}.balls: обязательный массив [[x,y,z,r], ...]"));
+    };
+    if items.is_empty() || items.len() > 16 {
+        return Err(format!("{ctx}.balls: {} шаров (нужно 1..16)", items.len()));
+    }
+    let mut balls = Vec::with_capacity(items.len());
+    for (k, b) in items.iter().enumerate() {
+        let bctx = format!("{ctx}.balls[{k}]");
+        let J::Arr(vals) = b else {
+            return Err(format!("{bctx}: ожидался массив [x, y, z, r]"));
+        };
+        if vals.len() != 4 {
+            return Err(format!("{bctx}: длина {}, нужно 4 (x, y, z, r)", vals.len()));
+        }
+        let mut nums = [0f32; 4];
+        for (j, v) in vals.iter().enumerate() {
+            let J::Num(x) = v else {
+                return Err(format!("{bctx}[{j}]: ожидалось число"));
+            };
+            nums[j] = *x as f32;
+        }
+        if nums.iter().any(|x| !x.is_finite()) {
+            return Err(format!("{bctx}: нечисловые координаты"));
+        }
+        if !(nums[3] > 0.0) {
+            return Err(format!("{bctx}[3]: радиус должен быть > 0"));
+        }
+        balls.push(Ball { c: V3::new(nums[0], nums[1], nums[2]), r: nums[3] });
+    }
+    Ok(MetaballGroup { balls, material, threshold })
 }
 
 fn vec3_json(v: &[f32; 3]) -> String {
@@ -1634,5 +1842,70 @@ mod wp8_tests {
         }
         assert!(max_err < 0.05, "DEM-рельеф в сцене: ошибка {max_err}");
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod wp9_tests {
+    use super::*;
+
+    #[test]
+    fn csg_and_metaballs_roundtrip() {
+        let mut p = SceneParams::default();
+        let mut g = MetaballGroup {
+            balls: vec![
+                Ball { c: V3::new(480.0, 30.0, 900.0), r: 14.0 },
+                Ball { c: V3::new(496.0, 30.0, 900.0), r: 10.0 },
+            ],
+            material: Material::boulder(),
+            threshold: 1.0,
+        };
+        g.material.albedo = V3::new(0.4, 0.2, 0.1);
+        p.metaballs = vec![g];
+        let mut doc = SceneDoc::from_params(&p);
+        doc.objects.clear();
+        doc.objects.push(Object::csg(
+            BoolOp::Subtract,
+            CsgPrim::sphere(V3::new(500.0, 28.0, 890.0), 14.0),
+            CsgPrim::boxx(V3::new(500.0, 28.0, 890.0), V3::new(5.0, 9.0, 6.0), 30.0),
+            Material::boulder(),
+        ));
+        doc.objects.push(Object::csg(
+            BoolOp::Union,
+            CsgPrim::cylinder(V3::new(440.0, 20.0, 900.0), 6.0, 4.0, 18.0),
+            CsgPrim::sphere(V3::new(440.0, 38.0, 900.0), 6.0),
+            Material::rock(),
+        ));
+        doc.objects.push(Object::csg(
+            BoolOp::Intersect,
+            CsgPrim::sphere(V3::new(420.0, 24.0, 920.0), 10.0),
+            CsgPrim::sphere(V3::new(426.0, 24.0, 920.0), 10.0),
+            Material::default(),
+        ));
+        let js = doc.to_json();
+        let back = SceneDoc::from_json(&js).expect("round-trip csg/metaballs");
+        assert_eq!(doc, back);
+        assert!(js.contains("\"kind\": \"csg\""));
+        assert!(js.contains("\"metaballs\""));
+        assert!(js.contains("\"shape\": \"cylinder\""));
+    }
+
+    #[test]
+    fn bad_csg_metaballs_error_with_path() {
+        let cases: Vec<(String, &str)> = vec![
+            (r#"{"version": 2, "objects": [{"kind": "csg", "op": "xor", "a": {"shape": "sphere", "center": [0,0,0], "r": 1}, "b": {"shape": "sphere", "center": [1,0,0], "r": 1}}]}"#.into(), "objects[0].op"),
+            (r#"{"version": 2, "objects": [{"kind": "csg", "op": "union", "a": {"shape": "csg"}, "b": {"shape": "sphere", "center": [1,0,0], "r": 1}}]}"#.into(), "objects[0].a.shape"),
+            (r#"{"version": 2, "objects": [{"kind": "csg", "op": "union", "a": {"shape": "sphere", "center": [0,0,0], "r": 0}, "b": {"shape": "sphere", "center": [1,0,0], "r": 1}}]}"#.into(), "objects[0].a.r"),
+            (r#"{"version": 2, "objects": [{"kind": "csg", "op": "union", "a": {"shape": "sphere", "center": [0,0,0], "r": 1}}]}"#.into(), "objects[0].b"),
+            (r#"{"version": 2, "metaballs": [{"balls": []}]}"#.into(), "metaballs[0].balls"),
+            (r#"{"version": 2, "metaballs": [{"balls": [[1,2,3,0]]}]}"#.into(), "metaballs[0].balls[0][3]"),
+            (r#"{"version": 2, "metaballs": [{"balls": [[1,2,3,4]], "threshold": 0}]}"#.into(), "metaballs[0].threshold"),
+            (r#"{"version": 2, "metaballs": [{"balls": [[1,2,3]]}]}"#.into(), "metaballs[0].balls[0]"),
+            (r#"{"version": 2, "metaballs": [{"balls": [[1,2,3,4]], "wat": 1}]}"#.into(), "неизвестное поле «wat»"),
+        ];
+        for (js, want) in cases {
+            let err = SceneDoc::from_json(&js).unwrap_err();
+            assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
+        }
     }
 }

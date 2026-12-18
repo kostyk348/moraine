@@ -155,6 +155,13 @@ impl WgpuBackend {
         cfg: &RenderConfig,
         debug_kinds: bool,
     ) -> Result<(Vec<u8>, Totals), String> {
+        if !scene.metaballs.is_empty()
+            || scene.objects.iter().any(|o| matches!(o.shape, moraine::scene::Shape::Csg { .. }))
+        {
+            return Err(
+                "GPU-бэкенд: в сцене есть CSG/metaballs — они реализованы только в CPU-пути (--backend cpu)".into(),
+            );
+        }
         let c = ctx()?;
         let (w, h) = (cfg.w, cfg.h);
         if w == 0 || h == 0 {
@@ -229,6 +236,7 @@ impl WgpuBackend {
                 moraine::scene::Shape::Cylinder { r0, r1, h } => (2.0f32, [r0, r1, h, 0.0]),
                 // Tree разворачивается при сборке сцены; сюда не попадает
                 moraine::scene::Shape::Tree { .. } => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
+                moraine::scene::Shape::Csg { .. } => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
             };
             let yaw = o.yaw_deg.to_radians();
             sph.extend_from_slice(&[o.c.x, o.c.y, o.c.z, kindf]);
@@ -447,4 +455,36 @@ mod tests {
         assert!((le2 - 0.5).abs() < 1e-9);
         assert!((gt8 - 0.5).abs() < 1e-9);
     }
+    #[test]
+    fn rejects_csg_and_metaballs_before_gpu_init() {
+        use moraine::camera::Camera;
+        use moraine::material::Material;
+        use moraine::math::V3;
+        use moraine::render::RenderConfig;
+        use moraine::scene::{Ball, BoolOp, CsgPrim, MetaballGroup, Object, SceneParams};
+        use moraine::backend::RenderBackend;
+        let cam = Camera { pos: V3::new(512.0, 84.0, 1120.0), target: V3::new(505.0, 30.0, 400.0), fov_y_deg: 50.0, aspect: 1.0 };
+        let cfg = RenderConfig { w: 8, h: 8, spp: 1, seed: 7, threads: 1, fog: 0.0, exposure: 1.0 };
+        let mut p = SceneParams::default();
+        p.terrain_n = 16;
+        let s = p.build_with_objects(vec![Object::csg(
+            BoolOp::Union,
+            CsgPrim::sphere(V3::new(500.0, 30.0, 880.0), 5.0),
+            CsgPrim::sphere(V3::new(506.0, 30.0, 880.0), 5.0),
+            Material::boulder(),
+        )]);
+        let e = super::WgpuBackend.render(&s, &cam, &cfg).unwrap_err();
+        assert!(e.contains("CSG/metaballs"), "ошибка: {e}");
+        let mut p2 = SceneParams::default();
+        p2.terrain_n = 16;
+        p2.metaballs = vec![MetaballGroup {
+            balls: vec![Ball { c: V3::new(500.0, 30.0, 880.0), r: 6.0 }],
+            material: Material::default(),
+            threshold: 1.0,
+        }];
+        let s2 = p2.build();
+        let e2 = super::WgpuBackend.render(&s2, &cam, &cfg).unwrap_err();
+        assert!(e2.contains("CSG/metaballs"), "ошибка: {e2}");
+    }
+
 }

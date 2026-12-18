@@ -1035,6 +1035,15 @@ impl MoraineApp {
                         format!("r {:.0}→{:.0} · h {:.0}", r0, r1, h),
                     ),
                     ObjShape::Tree { h } => (tr(self.lang, "kindtree"), format!("h {:.0}", h)),
+                    ObjShape::Csg { op, .. } => (
+                        tr(self.lang, "kindcsg"),
+                        match op {
+                            moraine::scene::BoolOp::Union => tr(self.lang, "csgunion"),
+                            moraine::scene::BoolOp::Subtract => tr(self.lang, "csgsub"),
+                            moraine::scene::BoolOp::Intersect => tr(self.lang, "csgint"),
+                        }
+                        .to_string(),
+                    ),
                 }
             } else {
                 let l = &self.doc.params.lights[idx - n_obj];
@@ -1342,6 +1351,9 @@ impl MoraineApp {
                                 *h = v;
                                 changed = true;
                             }
+                        }
+                        ObjShape::Csg { .. } => {
+                            // CSG-геометрия редактируется в JSON (a/b/op); здесь только заголовок
                         }
                     }
                     // инстансы (узел 19, WP7): копии + разброс (высота по рельефу при сборке)
@@ -1988,6 +2000,10 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "kindcyl" => if ru { "ЦИЛИНДР" } else { "CYLINDER" },
         "kindtree" => if ru { "ЕЛЬ" } else { "FIR" },
         "time" => if ru { "ВРЕМЯ" } else { "TIME" },
+        "kindcsg" => if ru { "CSG" } else { "CSG" },
+        "csgunion" => if ru { "ОБЪЕДИНЕНИЕ" } else { "UNION" },
+        "csgsub" => if ru { "ВЫЧИТАНИЕ" } else { "SUBTRACT" },
+        "csgint" => if ru { "ПЕРЕСЕЧЕНИЕ" } else { "INTERSECT" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },

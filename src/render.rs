@@ -11,7 +11,7 @@ use crate::camera::Camera;
 use crate::material::{bump_h, bump_normal_at, Material};
 use crate::math::{mix, smoothstep, Ray, V3};
 use crate::noise::{fbm2, hash_u32};
-use crate::scene::{Object, Scene};
+use crate::scene::{MetaballGroup, Object, Scene};
 use crate::terrain::TerrainCounters;
 
 #[derive(Clone, Copy)]
@@ -47,6 +47,7 @@ enum Hit {
     Terrain,
     Water,
     Object(usize),
+    Metaball(usize),
 }
 
 /// Линейный HDR-рендер: w*h*3 f32 (exposure применён, тонмаппинга и гаммы НЕТ).
@@ -138,6 +139,13 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
             n_geom = n;
         }
     }
+    for (gi, g) in scene.metaballs.iter().enumerate() {
+        if let Some((t, n)) = crate::implicit::metaball_hit(g, ray, 1e-2, best) {
+            best = t;
+            kind = Hit::Metaball(gi);
+            n_geom = n;
+        }
+    }
     if let Some(wy) = scene.water_y {
         if ray.d.y.abs() > 1e-6 {
             let t = (wy - ray.o.y) / ray.d.y;
@@ -153,7 +161,34 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
         Hit::Terrain => shade_terrain(scene, ray, best, depth, acc, cfg),
         Hit::Water => shade_water(scene, ray, best, depth, acc, cfg),
         Hit::Object(i) => shade_object(scene, &scene.objects[i], ray, best, n_geom, depth, acc, cfg),
+        Hit::Metaball(i) => shade_metaball(scene, &scene.metaballs[i], ray, best, n_geom, depth, acc, cfg),
     }
+}
+
+/// Шейдинг метаболов (узел 18): как объект без стекла — albedo/bump/блик/отражение/туман.
+#[allow(clippy::too_many_arguments)]
+fn shade_metaball(
+    scene: &Scene,
+    g: &MetaballGroup,
+    ray: &Ray,
+    t: f32,
+    n_geom: V3,
+    depth: u32,
+    acc: &mut Acc,
+    cfg: &RenderConfig,
+) -> V3 {
+    let p = ray.at(t);
+    let mat: &Material = &g.material;
+    let n = mat.bump_normal(p, n_geom);
+    let albedo = mat.albedo_at(p);
+    let (base, sp) = lit_surface(scene, p, n, ray.d, albedo, mat.spec, mat.gloss, mat.emission, acc);
+    let mut col = base + sp;
+    if mat.reflect > 1e-3 && depth < 2 {
+        let rdir = ray.d.reflect(n);
+        let r = trace(scene, &Ray { o: p + n * 0.05, d: rdir }, depth + 1, acc, cfg);
+        col = col.lerp(r, mat.reflect.min(1.0));
+    }
+    apply_fog(scene, col, ray.d, t, cfg)
 }
 
 /// Преломление по Снеллиусу — та же формула, что WGSL `refract(e1, e2, eta)`:
@@ -209,6 +244,27 @@ fn sun_visibility(scene: &Scene, o: V3, d: V3, max_t: f32, acc: &mut Acc) -> f32
                 best = t;
                 hit_obj = Some(i);
             }
+        }
+        let mut mb_gi: Option<usize> = None;
+        for (gi, g) in scene.metaballs.iter().enumerate() {
+            if let Some((t, _)) = crate::implicit::metaball_hit(g, &r, 0.05, best) {
+                best = t;
+                mb_gi = Some(gi);
+                hit_obj = None;
+            }
+        }
+        if let Some(gi) = mb_gi {
+            let op = scene.metaballs[gi].material.opacity.clamp(0.0, 1.0);
+            if op >= 0.999 {
+                return 0.0;
+            }
+            vis *= 1.0 - op;
+            if vis < 0.01 {
+                return vis;
+            }
+            origin = origin + d * (best + 0.05);
+            max_t -= best + 0.05;
+            continue;
         }
         match hit_obj {
             Some(i) => {

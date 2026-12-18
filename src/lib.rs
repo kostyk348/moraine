@@ -21,6 +21,7 @@ pub mod exchange;
 pub mod env;
 pub mod hdr;
 pub mod image;
+pub mod implicit;
 pub mod material;
 pub mod math;
 pub mod noise;

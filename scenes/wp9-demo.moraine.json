@@ -1,0 +1,440 @@
+{
+ "version": 2,
+ "name": "wp9-demo",
+ "camera": {
+  "pos": [
+   512,
+   84,
+   1120
+  ],
+  "target": [
+   505,
+   30,
+   400
+  ],
+  "fov_y_deg": 50
+ },
+ "sky": {
+  "sun_az_deg": 140,
+  "sun_el_deg": 13,
+  "cloud_cover": 0.38,
+  "fog": 0.00025,
+  "ambient": 0.18,
+  "exposure": 1
+ },
+ "terrain": {
+  "seed": 7,
+  "n": 192,
+  "sea_level": 14,
+  "water": true,
+  "materials": {
+   "snow_line": [
+    0.68,
+    0.86
+   ],
+   "rock_slope": [
+    0.22,
+    0.5
+   ],
+   "rock_rel": [
+    0.45,
+    0.8
+   ],
+   "grass": {
+    "albedo": [
+     0.09,
+     0.2,
+     0.05
+    ],
+    "noise_scale": 0.013,
+    "noise_amt": 0.28,
+    "bump": 0.35,
+    "bump_scale": 0.09,
+    "spec": 0,
+    "gloss": 24,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   },
+   "sand": {
+    "albedo": [
+     0.45,
+     0.37,
+     0.25
+    ],
+    "noise_scale": 0.02,
+    "noise_amt": 0.18,
+    "bump": 0.25,
+    "bump_scale": 0.12,
+    "spec": 0.05,
+    "gloss": 16,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   },
+   "rock": {
+    "albedo": [
+     0.17,
+     0.145,
+     0.12
+    ],
+    "noise_scale": 0.03,
+    "noise_amt": 0.3,
+    "bump": 0.55,
+    "bump_scale": 0.07,
+    "spec": 0.18,
+    "gloss": 32,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   },
+   "snow": {
+    "albedo": [
+     0.86,
+     0.88,
+     0.93
+    ],
+    "noise_scale": 0.015,
+    "noise_amt": 0.1,
+    "bump": 0.2,
+    "bump_scale": 0.05,
+    "spec": 0.45,
+    "gloss": 64,
+    "reflect": 0.05,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   }
+  }
+ },
+ "objects": [
+  {
+   "kind": "sphere",
+   "center": [
+    408,
+    19,
+    896
+   ],
+   "r": 10,
+   "material": {
+    "albedo": [
+     0.12,
+     0.11,
+     0.1
+    ],
+    "noise_scale": 0.11,
+    "noise_amt": 0.3,
+    "bump": 0.5,
+    "bump_scale": 0.11,
+    "spec": 0.35,
+    "gloss": 24,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   }
+  },
+  {
+   "kind": "sphere",
+   "center": [
+    442,
+    16.5,
+    922
+   ],
+   "r": 5.5,
+   "material": {
+    "albedo": [
+     0.1,
+     0.095,
+     0.09
+    ],
+    "noise_scale": 0.11,
+    "noise_amt": 0.3,
+    "bump": 0.5,
+    "bump_scale": 0.11,
+    "spec": 0.35,
+    "gloss": 24,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   }
+  },
+  {
+   "kind": "sphere",
+   "center": [
+    372,
+    16,
+    934
+   ],
+   "r": 4.2,
+   "material": {
+    "albedo": [
+     0.11,
+     0.1,
+     0.095
+    ],
+    "noise_scale": 0.11,
+    "noise_amt": 0.3,
+    "bump": 0.5,
+    "bump_scale": 0.11,
+    "spec": 0.35,
+    "gloss": 24,
+    "reflect": 0,
+    "emission": [
+     0,
+     0,
+     0
+    ],
+    "opacity": 1,
+    "ior": 1.5
+   }
+  },
+  {
+   "kind": "csg",
+   "op": "subtract",
+   "a": {
+    "shape": "box",
+    "center": [
+     500.0,
+     24.0,
+     880.0
+    ],
+    "size": [
+     10.0,
+     8.0,
+     8.0
+    ],
+    "yaw_deg": 20.0
+   },
+   "b": {
+    "shape": "sphere",
+    "center": [
+     500.0,
+     26.0,
+     880.0
+    ],
+    "r": 7.0
+   },
+   "material": {
+    "albedo": [
+     0.3,
+     0.28,
+     0.26
+    ],
+    "noise_scale": 0.05,
+    "noise_amt": 0.3,
+    "bump": 0.6,
+    "bump_scale": 0.08,
+    "spec": 0.25,
+    "gloss": 24.0,
+    "reflect": 0.0,
+    "emission": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "opacity": 1.0,
+    "ior": 1.5
+   }
+  },
+  {
+   "kind": "csg",
+   "op": "union",
+   "a": {
+    "shape": "cylinder",
+    "center": [
+     440.0,
+     20.0,
+     900.0
+    ],
+    "r0": 7.0,
+    "r1": 5.0,
+    "h": 16.0
+   },
+   "b": {
+    "shape": "sphere",
+    "center": [
+     440.0,
+     36.0,
+     900.0
+    ],
+    "r": 5.0
+   },
+   "material": {
+    "albedo": [
+     0.22,
+     0.24,
+     0.2
+    ],
+    "noise_scale": 0.05,
+    "noise_amt": 0.3,
+    "bump": 0.6,
+    "bump_scale": 0.08,
+    "spec": 0.25,
+    "gloss": 24.0,
+    "reflect": 0.0,
+    "emission": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "opacity": 1.0,
+    "ior": 1.5
+   }
+  },
+  {
+   "kind": "csg",
+   "op": "intersect",
+   "a": {
+    "shape": "sphere",
+    "center": [
+     420.0,
+     24.0,
+     924.0
+    ],
+    "r": 9.0
+   },
+   "b": {
+    "shape": "sphere",
+    "center": [
+     426.0,
+     26.0,
+     924.0
+    ],
+    "r": 8.0
+   },
+   "material": {
+    "albedo": [
+     0.35,
+     0.3,
+     0.24
+    ],
+    "noise_scale": 0.05,
+    "noise_amt": 0.3,
+    "bump": 0.6,
+    "bump_scale": 0.08,
+    "spec": 0.25,
+    "gloss": 24.0,
+    "reflect": 0.0,
+    "emission": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "opacity": 1.0,
+    "ior": 1.5
+   }
+  }
+ ],
+ "timeline": {
+  "duration": 6.0,
+  "keys": [
+   {
+    "t": 0.0,
+    "sun_az_deg": 140.0,
+    "sun_el_deg": 13.0,
+    "exposure": 1.0,
+    "cam_pos": [
+     512,
+     84,
+     1120
+    ],
+    "cam_target": [
+     505,
+     30,
+     400
+    ]
+   },
+   {
+    "t": 6.0,
+    "sun_az_deg": 250.0,
+    "sun_el_deg": 7.0,
+    "exposure": 1.25,
+    "cam_pos": [
+     560.0,
+     70.0,
+     1160.0
+    ],
+    "cam_target": [
+     505.0,
+     28.0,
+     420.0
+    ]
+   }
+  ]
+ },
+ "metaballs": [
+  {
+   "threshold": 1.0,
+   "material": {
+    "albedo": [
+     0.26,
+     0.2,
+     0.16
+    ],
+    "noise_scale": 0.05,
+    "noise_amt": 0.3,
+    "bump": 0.6,
+    "bump_scale": 0.08,
+    "spec": 0.25,
+    "gloss": 24.0,
+    "reflect": 0.0,
+    "emission": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "opacity": 1.0,
+    "ior": 1.5
+   },
+   "balls": [
+    [
+     470.0,
+     34.0,
+     856.0,
+     9.0
+    ],
+    [
+     484.0,
+     32.0,
+     858.0,
+     7.0
+    ],
+    [
+     478.0,
+     44.0,
+     858.0,
+     5.0
+    ]
+   ]
+  }
+ ]
+}

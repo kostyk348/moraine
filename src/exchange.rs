@@ -171,6 +171,7 @@ fn object_mesh(o: &Object) -> Option<Mesh> {
         Shape::Box { half } => Some(box_mesh(o.c, half, o.yaw_deg)),
         Shape::Cylinder { r0, r1, h } => Some(cylinder_mesh(o.c, r0, r1, h, 24)),
         Shape::Tree { .. } => None,
+        Shape::Csg { .. } => None,
     }
 }
 

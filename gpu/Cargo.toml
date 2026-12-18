@@ -1,6 +1,6 @@
 [package]
 name = "moraine-gpu"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Moraine GPU backend (WP1): wgpu 30 compute, WGSL port of render.rs; CPU stays the reference"
