@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use moraine::backend;
 use moraine::dte;
+use moraine::exchange;
 use moraine::image;
 use moraine::render::RenderConfig;
 use moraine::scene::SceneParams;
@@ -15,7 +16,7 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.8.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.9.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
            --out PATH         выходной файл: .png (frame.png), .ppm, .exr (HALF) или .pfm (f32) — HDR линейный (CPU)\n\
@@ -23,6 +24,9 @@ fn print_help() {
            --spp N            семплов на пиксель (8)\n\
            --scene PATH       загрузить сцену *.moraine.json (формат v1: камера, небо, рельеф, валуны)\n\
            --save-scene PATH  сохранить текущую сцену в *.moraine.json (после применения флагов)\n\
+           --time SEC          применить таймлайн сцены (timeline) на момент SEC\n\
+           --export-obj PATH   экспорт сцены в Wavefront OBJ (рельеф + примитивы)\n\
+           --export-dem PATH   экспорт рельефа в Esri ASCII grid (.asc)\n\
            --dte-terrain      рельеф из DTE-графа (WP3: 16-битная карта высот, канонический RIDGED FIELD)\n\
            --terrain N        сетка террейна N×N ячеек, 8..4096 (192)\n\
            --seed N           зерно процедурного рельефа и шума сэмплов (7)\n\
@@ -64,6 +68,9 @@ fn main() {
     let mut ov_exposure: Option<f32> = None;
     let mut ov_dry = false;
     let mut ov_dte = false;
+    let mut time_at: Option<f32> = None;
+    let mut export_obj_path: Option<String> = None;
+    let mut export_dem_path: Option<String> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
@@ -83,6 +90,9 @@ fn main() {
                 | "--backend"
                 | "--scene"
                 | "--save-scene"
+                | "--time"
+                | "--export-obj"
+                | "--export-dem"
         );
         if needs_value {
             let Some(v) = args.get(i + 1) else {
@@ -109,6 +119,11 @@ fn main() {
                 "--backend" => backend_name = v.clone(),
                 "--scene" => scene_path = Some(v.clone()),
                 "--save-scene" => save_scene = Some(v.clone()),
+                "--time" => {
+                    time_at = Some(v.parse().unwrap_or_else(|_| die(&format!("--time: не число: {v}"))));
+                }
+                "--export-obj" => export_obj_path = Some(v.clone()),
+                "--export-dem" => export_dem_path = Some(v.clone()),
                 _ => unreachable!(),
             }
             i += 2;
@@ -170,11 +185,34 @@ fn main() {
             Err(e) => die(&format!("--save-scene {path}: {e}")),
         }
     }
+    if let Some(t) = time_at {
+        let Some(tl) = &doc.timeline else {
+            die("--time: у сцены нет таймлайна (поле timeline)");
+        };
+        let dur = tl.duration;
+        let keys = tl.keys.len();
+        doc = doc.at_time(t);
+        println!("moraine: время {t:.3} с (таймлайн {dur:.2} с, ключей {keys})");
+    }
 
     let aspect = w as f32 / h as f32;
     let t0 = Instant::now();
     let (scene, cam) = doc.build(aspect);
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if let Some(path) = &export_obj_path {
+        let e = exchange::export_obj(&scene);
+        match std::fs::write(path, &e.text) {
+            Ok(()) => println!("moraine: OBJ → {path} ({} вершин, {} граней, {} Б)", e.verts, e.faces, e.text.len()),
+            Err(err) => die(&format!("--export-obj {path}: {err}")),
+        }
+    }
+    if let Some(path) = &export_dem_path {
+        let asc = exchange::dem_asc(&scene.terrain);
+        match std::fs::write(path, &asc) {
+            Ok(()) => println!("moraine: DEM → {path} ({}×{} ячеек, {} Б)", scene.terrain.n + 1, scene.terrain.n + 1, asc.len()),
+            Err(err) => die(&format!("--export-dem {path}: {err}")),
+        }
+    }
 
     let cfg = RenderConfig {
         w,

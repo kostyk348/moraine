@@ -378,6 +378,8 @@ struct MoraineApp {
     brush_grid: Option<(u32, Vec<f32>)>,
     /// Последняя точка мазка кисти (анти-дребезг).
     last_dab: Option<(f32, f32)>,
+    /// Текущее время таймлайна (сек), анимация сцены.
+    time_cur: f32,
 }
 
 impl MoraineApp {
@@ -424,6 +426,7 @@ impl MoraineApp {
             obj_page: 0,
             brush_grid: None,
             last_dab: None,
+            time_cur: 0.0,
         }
     }
 
@@ -435,7 +438,11 @@ impl MoraineApp {
         let job = Job {
             id: self.seq,
             kind,
-            doc: self.doc.clone(),
+            doc: if self.doc.timeline.is_some() {
+                self.doc.at_time(self.time_cur)
+            } else {
+                self.doc.clone()
+            },
             w,
             h,
             spp,
@@ -639,6 +646,17 @@ impl MoraineApp {
             let s = (v.round() as u32).clamp(1, 60);
             if s != self.doc.params.seed {
                 self.doc.params.seed = s;
+                changed = true;
+            }
+        }
+        if let Some(tl) = self.doc.timeline.clone() {
+            y += 42.0;
+            let mut v = self.time_cur;
+            let dur = tl.duration;
+            if slider(ui, p, &f, x, y, w, "time", tr(self.lang, "time"), &mut v, 0.0, dur, 0.0, |v| {
+                format!("{v:.2} s")
+            }) {
+                self.time_cur = v.clamp(0.0, dur);
                 changed = true;
             }
         }
@@ -1969,6 +1987,7 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "objrad" => if ru { "РАЗБРОС" } else { "SCATTER" },
         "kindcyl" => if ru { "ЦИЛИНДР" } else { "CYLINDER" },
         "kindtree" => if ru { "ЕЛЬ" } else { "FIR" },
+        "time" => if ru { "ВРЕМЯ" } else { "TIME" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },

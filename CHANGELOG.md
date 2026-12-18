@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.9.0 — 2026-12-18 (WP8: OBJ/DEM-обмен, анимация/таймлайн)
+
+### Ядро (`moraine`)
+- **`src/exchange.rs`**: `export_obj(&Scene)` — Wavefront OBJ (рельеф квадами + сфера/бокс/цилиндр/ель;
+  `o terrain`, `o obj_i`, `usemtl mat_N`); `dem_asc(&HeightField)` / `parse_dem_asc(&str)` — Esri ASCII grid;
+  `DemGrid::sample` (билинейно, NODATA→0), `terrain_from_dem(dem, n, size, scale)`.
+- **`src/anim.rs`**: `Key`, `Timeline`, `sample(keys, t)` — дорожки `sun_az_deg/sun_el_deg/exposure/cam_pos/cam_target`
+  с кусочно-линейной интерполяцией и крайними значениями; `validate`.
+- `SceneParams.{dem, dem_scale}`; `SceneDoc.{dem_path, timeline}`; `SceneDoc::at_time(t) -> SceneDoc`;
+  JSON `terrain.dem`/`terrain.dem_scale` и корневой `timeline` (строгий разбор, ошибки с путями).
+- `SceneDoc::build` грузит DEM-файл (ошибка → предупреждение, сцена живёт).
+
+### CLI
+- `--time SEC` (применяет таймлайн; без таймлайна — exit 2), `--export-obj PATH`, `--export-dem PATH`.
+
+### GUI
+- Слайдер **ВРЕМЯ (с)** в левой рейке, когда у сцены есть `timeline`; задания рендера строятся из `doc.at_time(t)`;
+  сохранение сцены пишет таймлайн. Стартовая сцена `scenes/start.moraine.json` получила таймлайн 6 с
+  (t=0 — STUDY 07, t=6 — закат, экспозиция 1.25, камера выше/ближе).
+
+### Проверено
+- Тесты ядра: **66/66** (+2 anim, +2 exchange, +3 scene_doc WP8; было 59).
+- `--time 0` на сцене с таймлайном — **байт-в-байт** как дефолтный кадр; `--time 3/6` рендерятся
+  (`docs/demo-wp8.png` — закат t=6, 2.4 с на 640×360×8).
+- OBJ STUDY 07: 38 047 вершин, 37 728 граней, 1.92 МБ; DEM: 193×193 `.asc` 302 КБ; сцена с `terrain.dem`
+  рендерится без предупреждений (max_h 139.5, как у процедурной).
+
 ## 0.8.0 — 2026-12-18 (WP7: цилиндр/конус, ель, инстансы, Terrain Editor)
 
 ### Ядро (`moraine`)

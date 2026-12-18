@@ -24,6 +24,7 @@
 use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
+use crate::anim::{self, Key, Timeline};
 use crate::scene::{InstancesSpec, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
@@ -65,6 +66,10 @@ pub struct SceneDoc {
     pub objects: Vec<Object>,
     /// Путь к карте окружения (.pfm/.exr) из поля корня `env`; грузится в `build`.
     pub env_path: Option<String>,
+    /// Путь к DEM-файлу (.asc) из `terrain.dem`; грузится в `build`.
+    pub dem_path: Option<String>,
+    /// Таймлайн анимации (WP8, узел 28): ключи камеры/солнца/экспозиции.
+    pub timeline: Option<Timeline>,
 }
 
 impl SceneDoc {
@@ -76,6 +81,8 @@ impl SceneDoc {
             params: p.clone(),
             objects: p.default_objects(),
             env_path: None,
+            dem_path: None,
+            timeline: None,
         }
     }
 
@@ -91,10 +98,46 @@ impl SceneDoc {
                 }
             }
         }
+        if p.dem.is_none() {
+            if let Some(path) = &self.dem_path {
+                let loaded = std::fs::read_to_string(path)
+                    .map_err(|e| format!("{path}: {e}"))
+                    .and_then(|t| crate::exchange::parse_dem_asc(&t));
+                match loaded {
+                    Ok(d) => p.dem = Some(std::sync::Arc::new(d)),
+                    Err(err) => eprintln!("moraine: dem «{path}»: {err} — пропущено"),
+                }
+            }
+        }
         (
             p.build_with_objects(self.objects.clone()),
             self.camera.to_camera(aspect),
         )
+    }
+
+    /// Документ на момент времени t: если есть таймлайн — камера, солнце и экспозиция
+    /// интерполируются по ключам; иначе возвращается копия без изменений.
+    pub fn at_time(&self, t: f32) -> SceneDoc {
+        let mut d = self.clone();
+        if let Some(tl) = &self.timeline {
+            let s = anim::sample(&tl.keys, t);
+            if let Some(v) = s.sun_az_deg {
+                d.params.sun_az_deg = v;
+            }
+            if let Some(v) = s.sun_el_deg {
+                d.params.sun_el_deg = v;
+            }
+            if let Some(v) = s.exposure {
+                d.params.exposure = v;
+            }
+            if let Some(v) = s.cam_pos {
+                d.camera.pos = v;
+            }
+            if let Some(v) = s.cam_target {
+                d.camera.target = v;
+            }
+        }
+        d
     }
 
     /// Сериализация в JSON (детерминированный порядок полей, короткая запись f32).
@@ -116,8 +159,12 @@ impl SceneDoc {
             p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure, p.sun_soft_deg
         ));
         s.push_str(&format!(
-            "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {},\n    \"materials\": {{\"snow_line\": [{}, {}], \"rock_slope\": [{}, {}], \"rock_rel\": [{}, {}],\n",
+            "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {}{},\n    \"materials\": {{\"snow_line\": [{}, {}], \"rock_slope\": [{}, {}], \"rock_rel\": [{}, {}],\n",
             p.seed, p.terrain_n, p.sea_level, p.water,
+            match &self.dem_path {
+                Some(dp) => format!(", \"dem\": \"{}\", \"dem_scale\": {}", esc(dp), p.dem_scale),
+                None => String::new(),
+            },
             tm.snow_lo, tm.snow_hi, tm.rock_slope_lo, tm.rock_slope_hi, tm.rock_rel_lo, tm.rock_rel_hi
         ));
         for (i, (name, m)) in [("grass", &tm.grass), ("sand", &tm.sand), ("rock", &tm.rock), ("snow", &tm.snow)]
@@ -191,6 +238,17 @@ impl SceneDoc {
         if let Some(e) = &self.env_path {
             s.push_str(&format!(",\n  \"env\": \"{}\"", esc(e)));
         }
+        if let Some(tl) = &self.timeline {
+            s.push_str(&format!(",\n  \"timeline\": {{\"duration\": {}, \"keys\": [", tl.duration));
+            for (i, k) in tl.keys.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("\n    ");
+                s.push_str(&key_json(k));
+            }
+            s.push_str("\n  ]}");
+        }
         s.push_str("\n}\n");
         s
     }
@@ -208,9 +266,9 @@ impl SceneDoc {
         }
         let v2 = ver == 2.0;
         if v2 {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects", "lights", "env", "timeline"], "корень")?;
         } else {
-            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env"], "корень")?;
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders", "lights", "env", "timeline"], "корень")?;
         }
         let name = match get(o, "name") {
             Some(J::Str(s)) => s.clone(),
@@ -268,7 +326,7 @@ impl SceneDoc {
 
         if let Some(te) = get(o, "terrain") {
             let to = as_obj(te, "terrain")?;
-            check_keys(to, &["seed", "n", "sea_level", "water", "materials", "edits"], "terrain")?;
+            check_keys(to, &["seed", "n", "sea_level", "water", "materials", "edits", "dem", "dem_scale"], "terrain")?;
             p.seed = want_u32(to, "seed", "terrain")?;
             p.terrain_n = want_u32(to, "n", "terrain")? as usize;
             if !(8..=4096).contains(&p.terrain_n) {
@@ -305,6 +363,21 @@ impl SceneDoc {
             }
         }
 
+        let mut dem_path: Option<String> = None;
+        if let Some(te) = get(o, "terrain") {
+            if let Ok(to) = as_obj(te, "terrain") {
+                if let Some(d) = get(to, "dem") {
+                    match d {
+                        J::Str(x) => dem_path = Some(x.clone()),
+                        _ => return Err("terrain.dem: ожидалась строка (путь к .asc)".to_string()),
+                    }
+                }
+                p.dem_scale = opt_num(to, "dem_scale", p.dem_scale, "terrain")?;
+                if !(p.dem_scale > 0.0 && p.dem_scale <= 100.0) {
+                    return Err("terrain.dem_scale: нужно (0..100]".to_string());
+                }
+            }
+        }
         let mut objects = p.default_objects();
         if v2 {
             if let Some(ob) = get(o, "objects") {
@@ -463,7 +536,11 @@ impl SceneDoc {
                 return Err("objects: нечисловые координаты".to_string());
             }
         }
-        Ok(SceneDoc { name, camera, params: p, objects, env_path })
+        let timeline = match get(o, "timeline") {
+            Some(t) => Some(parse_timeline(t)?),
+            None => None,
+        };
+        Ok(SceneDoc { name, camera, params: p, objects, env_path, dem_path, timeline })
     }
 }
 
@@ -996,6 +1073,76 @@ fn parse_edit(it: &J, ctx: &str) -> Result<TerrainEdit, String> {
     }
 }
 
+fn vec3_json(v: &[f32; 3]) -> String {
+    format!("[{}, {}, {}]", v[0], v[1], v[2])
+}
+
+fn key_json(k: &Key) -> String {
+    let mut s = format!("{{\"t\": {}", k.t);
+    if let Some(v) = k.sun_az_deg {
+        s.push_str(&format!(", \"sun_az_deg\": {v}"));
+    }
+    if let Some(v) = k.sun_el_deg {
+        s.push_str(&format!(", \"sun_el_deg\": {v}"));
+    }
+    if let Some(v) = k.exposure {
+        s.push_str(&format!(", \"exposure\": {v}"));
+    }
+    if let Some(v) = k.cam_pos {
+        s.push_str(&format!(", \"cam_pos\": {}", vec3_json(&v)));
+    }
+    if let Some(v) = k.cam_target {
+        s.push_str(&format!(", \"cam_target\": {}", vec3_json(&v)));
+    }
+    s.push('}');
+    s
+}
+
+/// Разбор таймлайна (узел 28, WP8). Ошибки — с путём timeline.keys[i].поле.
+fn parse_timeline(t: &J) -> Result<Timeline, String> {
+    let to = as_obj(t, "timeline")?;
+    check_keys(to, &["duration", "keys"], "timeline")?;
+    let duration = want_num(to, "duration", "timeline")?;
+    let J::Arr(items) = get(to, "keys").ok_or("timeline.keys: поле обязательно")? else {
+        return Err("timeline.keys: ожидался массив".to_string());
+    };
+    if items.len() > 64 {
+        return Err(format!("timeline.keys: {} > 64", items.len()));
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        let ctx = format!("timeline.keys[{i}]");
+        let ko = as_obj(it, &ctx)?;
+        check_keys(
+            ko,
+            &["t", "sun_az_deg", "sun_el_deg", "exposure", "cam_pos", "cam_target"],
+            &ctx,
+        )?;
+        let mut k = Key::at(want_num(ko, "t", &ctx)?);
+        if get(ko, "sun_az_deg").is_some() {
+            k.sun_az_deg = Some(want_num(ko, "sun_az_deg", &ctx)?);
+        }
+        if get(ko, "sun_el_deg").is_some() {
+            k.sun_el_deg = Some(want_num(ko, "sun_el_deg", &ctx)?);
+        }
+        if get(ko, "exposure").is_some() {
+            k.exposure = Some(want_num(ko, "exposure", &ctx)?);
+        }
+        if get(ko, "cam_pos").is_some() {
+            let a = want_vec3(ko, "cam_pos", &ctx)?;
+            k.cam_pos = Some([a[0], a[1], a[2]]);
+        }
+        if get(ko, "cam_target").is_some() {
+            let a = want_vec3(ko, "cam_target", &ctx)?;
+            k.cam_target = Some([a[0], a[1], a[2]]);
+        }
+        keys.push(k);
+    }
+    let tl = Timeline { duration, keys };
+    anim::validate(&tl).map_err(|e| format!("timeline: {e}"))?;
+    Ok(tl)
+}
+
 fn light_json(l: &Light) -> String {
     match l.kind {
         LightKind::Point => format!(
@@ -1405,5 +1552,87 @@ mod wp7_tests {
             let err = SceneDoc::from_json(&js).unwrap_err();
             assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wp8_tests {
+    use super::*;
+
+    #[test]
+    fn timeline_and_dem_roundtrip() {
+        let mut p = SceneParams::default();
+        p.dem_scale = 1.25;
+        let doc0 = SceneDoc::from_params(&p);
+        let mut doc = doc0.clone();
+        doc.dem_path = Some("scenes/dem/study-07.asc".to_string());
+        let mut k0 = Key::at(0.0);
+        k0.sun_az_deg = Some(140.0);
+        k0.cam_pos = Some(doc.camera.pos);
+        k0.cam_target = Some(doc.camera.target);
+        let mut k1 = Key::at(6.0);
+        k1.sun_az_deg = Some(250.0);
+        k1.sun_el_deg = Some(7.0);
+        k1.exposure = Some(1.25);
+        k1.cam_pos = Some([560.0, 70.0, 1160.0]);
+        doc.timeline = Some(Timeline { duration: 6.0, keys: vec![k0, k1] });
+        let js = doc.to_json();
+        let back = SceneDoc::from_json(&js).expect("round-trip");
+        assert_eq!(doc, back);
+        // at_time: t=0 — базовые значения, t=3 — середина, t=6 — вторая точка
+        let a0 = doc.at_time(0.0);
+        assert_eq!(a0.params.sun_az_deg, 140.0);
+        let a3 = doc.at_time(3.0);
+        assert!((a3.params.sun_az_deg - 195.0).abs() < 1e-3);
+        // sun_el_deg задан только в последнем ключе → константа 7.0 на всём отрезке
+        assert!((a3.params.sun_el_deg - 7.0).abs() < 1e-3);
+        assert!((a3.camera.pos[0] - (doc.camera.pos[0] + 560.0) * 0.5).abs() < 1e-2);
+        let a6 = doc.at_time(6.0);
+        assert_eq!(a6.params.sun_az_deg, 250.0);
+        assert_eq!(a6.camera.pos, [560.0, 70.0, 1160.0]);
+        // без таймлайна at_time — копия
+        let plain = doc0.at_time(5.0);
+        assert_eq!(plain, doc0);
+    }
+
+    #[test]
+    fn bad_timeline_error_with_path() {
+        let cases: Vec<(&str, &str)> = vec![
+            (r#"{"version": 2, "timeline": {"duration": 5, "keys": []}}"#, "timeline.keys"),
+            (r#"{"version": 2, "timeline": {"duration": 5, "keys": [{"t": 0, "sun_az_deg": 1}, {"t": 1}]}}"#, "timeline.keys[1]"),
+            (r#"{"version": 2, "timeline": {"duration": 5, "keys": [{"t": 0, "sun_az_deg": 1}, {"t": 9, "exposure": 1}]}}"#, "timeline.keys[1].t"),
+            (r#"{"version": 2, "timeline": {"duration": 5, "keys": [{"t": 0, "sun_az_deg": 1, "wat": 1}]}}"#, "неизвестное поле «wat»"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "dem": 5}}"#, "terrain.dem"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "dem_scale": 0}}"#, "dem_scale"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "dem_scale": 200}}"#, "dem_scale"),
+        ];
+        for (js, want) in cases {
+            let err = SceneDoc::from_json(js).unwrap_err();
+            assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
+        }
+    }
+
+    #[test]
+    fn dem_scene_builds_from_asc_file() {
+        // экспортируем рельеф по умолчанию в out/, читаем сценой через terrain.dem
+        let mut p = SceneParams::default();
+        p.terrain_n = 32; // маленькая сетка для теста
+        let base = p.build();
+        let asc = crate::exchange::dem_asc(&base.terrain);
+        let tmp = std::env::temp_dir().join("moraine_dem_test.asc");
+        std::fs::write(&tmp, &asc).unwrap();
+        let path = tmp.to_string_lossy().replace('\\', "/");
+        let js = format!(
+            r#"{{"version": 2, "terrain": {{"seed": 7, "n": 32, "sea_level": 14, "water": false, "dem": "{path}"}}, "objects": []}}"#
+        );
+        let doc = SceneDoc::from_json(&js).expect("дем-сцена");
+        let (scene, _) = doc.build(1.0);
+        // высоты DEM-рельефа близки к исходным (сетка та же 32, DEM 33×33 → растяжка 1:1)
+        let mut max_err = 0.0f32;
+        for (a, b) in scene.terrain.h.iter().zip(base.terrain.h.iter()) {
+            max_err = max_err.max((a - b).abs());
+        }
+        assert!(max_err < 0.05, "DEM-рельеф в сцене: ошибка {max_err}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -16,7 +16,7 @@
 | **WP2: формат сцены `*.moraine.json` v1** | мини-JSON без зависимостей (парсер/писатель/строгая схема с путями ошибок); CLI `--scene/--save-scene`; GUI: старт из `scenes/start.moraine.json`, кнопка SAVE SCENE; фикстура `scenes/study-07.moraine.json` | `--scene scenes/study-07.moraine.json` даёт **байт-в-байт** тот же кадр, что дефолтный запуск (`cmp` OK); 7 тестов; `--save-scene` + `--seed 42` → перечитывается |
 | **WP3-ядро: DTE** | граф скалярных полей [0,1]: 5 типов узлов (Noise fBm/ridged, Ramp, Blend 7 режимов, Warp, Const), ацикличность по построению; **16-битная карта высот** и регенерация в любом разрешении; канонический граф RIDGED FIELD; CLI `--dte-terrain` | тест `heightmap_16bit_regenerates_identically`: 64² vs 256² — **65×65 общих точек совпадают точно**, значения на сетке q/65535; `out/dte-640.png` (diff 70 % пикселей от встроенного рельефа при mean 102.2/std 51.2) |
 | Тесты ядра | **31/31** (`cargo test --release -p moraine`) | было 18 → +6 DTE +7 JSON-сцены |
-| Паритет с Bryce | **17 ✅ / 7 🟡 / 6 ⬜ из 30** → затронуто 24/30 = **80 %**, сделано 17/30 = **57 %** | `scripts/count_parity.py` |
+| Паритет с Bryce | **18 ✅ / 8 🟡 / 4 ⬜ из 30** → затронуто 26/30 = **87 %**, сделано 18/30 = **60 %** | `scripts/count_parity.py` |
 | Репозиторий | публичный, `master`, AGPL-3.0, v0.4.0 | https://github.com/kostyk348/moraine |
 
 **«Не хуже Bryce и ещё лучше» — где мы честно лучше уже сейчас** (измеримо): 64-bit native (Bryce 7 —
@@ -117,7 +117,7 @@ GUI читает `scenes/start.moraine.json`, если лежит рядом.
 
 ---
 
-## 6. Паритет с Bryce: 17 ✅ / 7 🟡 / 6 ⬜ из 30 (затронуто 80 %, сделано 57 %)
+## 6. Паритет с Bryce: 18 ✅ / 8 🟡 / 4 ⬜ из 30 (затронуто 87 %, сделано 60 %)
 
 | # | Узел Bryce | Статус | Подтверждение / чего нет |
 |---|---|---|---|
@@ -142,13 +142,13 @@ GUI читает `scenes/start.moraine.json`, если лежит рядом.
 | 19 | Instancing | ✅ | `instances {count, radius, seed}` у любого объекта (1..32 копий в диске, детерминированный хэш, высота по рельефу, yaw-джиттер; предел сцены 160 объектов); GUI: слайдеры КОПИИ/РАЗБРОС; нет массивов-инстансов и масштаба копий |
 | 20 | Lattice / деформации | ⬜ | нет (WP8) |
 | 21 | Trees / billboard-растительность | ✅ | процедурная **ель** (`kind:"tree"`, height → ствол + 3 конуса, кора/хвоя); ставится на рельеф (`ground_y` в GUI), инстансится в рощу; billboard-листвы нет |
-| 22 | Импорт/экспорт OBJ, DEM | ⬜ | нет (WP6) |
+| 22 | Импорт/экспорт OBJ, DEM | 🟡 | **экспорт OBJ** (рельеф + все примитивы: сфера/бокс/цилиндр, `o terrain` + `o obj_i`, `usemtl mat_id`), **экспорт/импорт DEM** (Esri ASCII grid `.asc`: `terrain.dem` + `dem_scale`, билинейный ресемплинг на сетку рельефа); CLI `--export-obj/--export-dem`; **импорта OBJ-мешей нет** (у рендера нет BVH по треугольникам) |
 | 23 | DTE (Deep Texture Editor) — граф компонентов | 🟡 | ядро: 5 типов узлов, **18 режимов смешения** (mix/mul/add/screen/diff/max/min/overlay/softlight/hardlight/dodge/burn/exclusion/subtract/divide/average/negate/reflect), ацикличность, RIDGED FIELD, 16-бит heightmap; **нет цветовых Ramp-палитр, каналов alpha/bump-материалов из DTE, редактора графа в GUI** |
 | 24 | Прозрачные / преломляющие материалы | ✅ | `Material.opacity/ior`: Снеллиус (CPU ≡ WGSL `refract`), вход/выход, ПВО, Шлик·sky, `sun_visibility` (стекло не даёт полную тень); тест `glass_object_roundtrip`, GPU `--objects-demo` PASS; приближение: одна ветка (refract ИЛИ reflect), без дисперсии/поглощения |
 | 25 | Источники света (radial/spot/area) | ✅ | точечные и прожекторные: `lights[]` (до 32), затухание `I/(1+d²/r²)`, конус `angle_deg/soft_deg` (smoothstep), тени до источника (max_t), блики Блинна-Фонга; CPU ≡ WGSL — 2 источника + мягкое солнце + env: mean 0.011/255, 99.972 % ≤2, PASS (`--wp6-demo`); в GUI: `+ СВЕТ`, вкладка СВЕТ; area-света нет |
 | 26 | HDRI / IBL | ✅ | equirect-карта окружения `.pfm`/`.exr` (поле `env`; свой читатель PFM/EXR HALF), билинейная выборка CPU ≡ WGSL; заменяет фон/туман/ambient(n)/отражения; нет поворота/силы env и префильтра IBL (ambient — выборка по нормали) |
 | 27 | EXR / HDR-вывод | ✅ | `src/hdr.rs`: OpenEXR (scanline, uncompressed, B/G/R HALF) + PFM (f32); `render_linear`; CLI `--out *.exr/*.pfm` (CPU); тесты f16/EXR/PFM + структурная проверка файла; нет ZIP/PIZ-сжатия и multilayer-RGB-каналов |
-| 28 | Анимация (камера, объекты, time curves) | ⬜ | нет (WP8) |
+| 28 | Анимация (камера, объекты, time curves) | ✅ | таймлайн `timeline {duration, keys[]}`: ключи с необязательными каналами `sun_az_deg/sun_el_deg/exposure/cam_pos/cam_target`, кусочно-линейная интерполяция по дорожкам (крайние значения за пределами ключей); `SceneDoc::at_time(t)`; CLI `--time SEC`; слайдер ВРЕМЯ в GUI; нет объектных треков (позиции/масштаб объектов) и motion blur |
 | 29 | Сцены `.bry/.br6` | ⬜ | сознательно нет; замена — `*.moraine.json` v1 (WP2 ✅) |
 | 30 | GUI (окна, панели, слайдеры) | 🟡 | редактор: outliner объектов (sphere/box, +/×, pager), вкладки ФОРМА/МАТЕРИАЛ/ОПТИКА, 7 пресетов (вкл. СТЕКЛО), 13 материальных слайдеров (alb R/G/B, шум, bump, spec, gloss, reflect, opacity, ior, emission R/G/B), орбита камеры мышью/зум, **светильники в списке (ПРОЖЕКТОР/ТОЧЕЧНЫЙ): + СВЕТ, вкладка СВЕТ (яркость/радиус/цвет/угол/край конуса), слайдер МЯГКОСТЬ солнца**, CPU/GPU, EN↔RU, RENDER/SAVE PNG/SCENE; нет ввода точных чисел, undo, редактора env-карты, слоёв рельефа и DTE-графа в GUI |
 
@@ -430,3 +430,54 @@ max 65 (единичный пиксель на кромке гало), **PASS**;
 - ⬜: CSG/boolean (17), Metaballs (18), Lattice/деформации (20), OBJ/DEM (22), анимация (28), `.bry` (29 — сознательно).
 - 🟡: Sky Lab (8), вода (9), материалы из DTE (11), волюметрика (14), ветвление reflect+refract (15),
   DTE-цвета/альфа/bump/редактор графа (23), GUI (30: ввод чисел, undo, редактор env/слоёв/DTE).
+
+---
+
+## 15. v0.9.0 — WP8: OBJ/DEM-обмен и анимация (таймлайн)
+
+**Закрыт узел 28 (анимация); узел 22 поднят ⬜→🟡 (экспорт OBJ + DEM import/export, без импорта OBJ-мешей).
+Паритет 18 ✅ / 8 🟡 / 4 ⬜ (87 % затронуто, 60 % сделано).**
+
+### OBJ (узел 22, экспорт)
+- `src/exchange.rs::export_obj(&Scene) -> ObjExport { text, verts, faces }`: рельеф — квады с шагом ≤128 по стороне
+  (193² при n=192 → stride 2), примитивы — сфера (UV 24×12), бокс (8 вершин, 6 квадов, yaw), цилиндр/конус
+  (24 сегмента, крышки-веера, вырожденный радиус → вершина-апекс), ель уже развёрнута на уровне Scene.
+  Заголовки `o terrain` / `o obj_i`, `usemtl terrain` / `usemtl mat_{mat_idx}`; индексы 1-based, вершины с 5 знаками.
+- Проверено: 38 047 вершин / 37 728 граней (1.92 МБ) на сцене STUDY 07; тест проверяет `o obj_i`, `usemtl` для
+  каждого объекта и что все индексы граней лежат в 1..=verts.
+
+### DEM (узел 22, импорт и экспорт)
+- `dem_asc(&HeightField) -> String` — Esri ASCII grid (`ncols/nrows = n+1`, `xllcorner 0`, `yllcorner 0`,
+  `cellsize = cell`, `NODATA_value -9999`, строки с севера, %.5g-подобная запись).
+- `parse_dem_asc(&str) -> Result<DemGrid, String>` — строгие ошибки (нет ncols/nrows/cellsize, неизвестный ключ,
+  размер вне 2..1025, cellsize≤0, значение не число/не конечно, нехватка/излишек значений).
+- `terrain_from_dem(&DemGrid, n, size, scale)` — билинейный ресемплинг DEM на квадрат `[0,size]²` (Δx, Δy
+  масштабируются раздельно), NODATA→0, множитель высоты `dem_scale`.
+- Сцена: `terrain.dem` (путь `.asc`, грузится в `SceneDoc::build` с предупреждением при ошибке) + `terrain.dem_scale`
+  (0<scale≤100); `SceneParams.dem: Option<Arc<DemGrid>>`. Round-trip тест: экспорт→разбор→рельеф, max_err < 2e-3.
+- Проверено CLI: `--export-dem scenes/dem/study-07.asc` (193×193, 302 КБ) и сцена `scenes/wp8-dem.moraine.json`
+  с `terrain.dem` рендерится без предупреждений, высоты (max_h 139.5) и время совпадают с процедурной.
+
+### Анимация (узел 28)
+- `src/anim.rs`: `Key { t, sun_az_deg?, sun_el_deg?, exposure?, cam_pos?, cam_target? }`, `Timeline { duration, keys }`
+  (2..=64 ключа, t по неубыванию в 0..=duration, хотя бы один канал в ключе), `sample(keys, t) -> Sample`:
+  на каждое поле — своя дорожка из ключей, где оно задано, кусочно-линейная интерполяция, за краями — крайнее
+  значение; поле без ключей не меняется. Валидация `anim::validate` с путями ошибок.
+- `SceneDoc::at_time(t) -> SceneDoc`: копия документа с подставленными `sun_az_deg/sun_el_deg/exposure` и
+  `camera.pos/target`; без таймлайна — точная копия. JSON `timeline` в корне; round-trip + тесты `sample`
+  (интерполяция, крайние значения, поля без ключей) и ошибок разбора (`timeline.keys[i]`, «неубывание», …).
+- CLI: `--time SEC` (ошибка exit 2, если таймлайна нет; печатает «время … (таймлайн …, ключей …)»).
+  Проверено: `--time 0` на `scenes/wp8-anim.moraine.json` — **байт-в-байт** совпадает с дефолтным кадром
+  (ключ t=0 равен базовым значениям), `--time 3` и `--time 6` рендерятся (кадр заката — `docs/demo-wp8.png`).
+- GUI: при наличии таймлайна в левой рейке появляется слайдер **ВРЕМЯ (с)** (0..duration); задания рендера
+  (`start_job`) получают `doc.at_time(self.time_cur)`; сохранение сцены пишет базовый документ с таймлайном.
+- `scenes/start.moraine.json` (стартовая сцена GUI) теперь с таймлайном 6 с: t=0 — STUDY 07, t=6 — солнце 250°/7°,
+  экспозиция 1.25, камера выше и ближе. `scenes/study-07.moraine.json` оставлена без таймлайна (эталон регресса).
+
+### Тесты
+- Ядра: **66/66** (было 59: +2 anim, +2 exchange (OBJ + DEM), +3 scene_doc WP8 (timeline/DEM round-trip, DEM-сцена из файла, ошибки)).
+
+### Что осталось до полного паритета (4 ⬜ + 8 🟡)
+- ⬜: CSG/boolean (17), Metaballs (18), Lattice/деформации (20), `.bry` (29 — сознательно).
+- 🟡: Sky Lab (8), вода (9), материалы из DTE (11), волюметрика (14), ветвление reflect+refract (15),
+  DTE-цвета/альфа/bump/редактор графа (23), OBJ-импорт мешей (22), GUI (30: ввод чисел, undo, объектные треки/редактор env/слоёв/DTE).

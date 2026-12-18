@@ -494,6 +494,10 @@ pub struct SceneParams {
     pub env: Option<Arc<EnvMap>>,
     /// Правки рельефа (Terrain Editor, WP7): raise/flatten поверх процедурной карты.
     pub terrain_edits: Vec<TerrainEdit>,
+    /// DEM-карта высот (WP8, узел 22): если задана — заменяет процедурный рельеф.
+    pub dem: Option<Arc<crate::exchange::DemGrid>>,
+    /// Множитель высот DEM (метры на единицу сетки).
+    pub dem_scale: f32,
 }
 
 impl Default for SceneParams {
@@ -515,6 +519,8 @@ impl Default for SceneParams {
             lights: Vec::new(),
             env: None,
             terrain_edits: Vec::new(),
+            dem: None,
+            dem_scale: 1.0,
         }
     }
 }
@@ -543,11 +549,15 @@ impl SceneParams {
     pub fn build_with_objects(&self, objects: Vec<Object>) -> Scene {
         let size = 1024.0f32;
         let seed = self.seed;
-        let mut terrain = match &self.terrain_dte {
-            Some(g) => crate::dte::heightfield(g, g.output, self.terrain_n, size, -12.0, 170.0),
-            None => HeightField::from_fn(self.terrain_n, size, move |x, z| {
-                terrain_height(x, z, size, seed)
-            }),
+        let mut terrain = if let Some(d) = &self.dem {
+            crate::exchange::terrain_from_dem(d, self.terrain_n, size, self.dem_scale)
+        } else {
+            match &self.terrain_dte {
+                Some(g) => crate::dte::heightfield(g, g.output, self.terrain_n, size, -12.0, 170.0),
+                None => HeightField::from_fn(self.terrain_n, size, move |x, z| {
+                    terrain_height(x, z, size, seed)
+                }),
+            }
         };
         terrain.apply_edits(&self.terrain_edits);
         let sea = self.sea_level;
