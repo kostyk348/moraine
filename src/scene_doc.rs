@@ -1,26 +1,35 @@
-//! Формат сцены `*.moraine.json` v1 (WP2). Своя сериализация без зависимостей:
-//! мини-JSON (парсер + писатель) и строгая валидация схемы с путями ошибок.
+//! Формат сцены `*.moraine.json` v2 (WP4; чтение v1 сохранено). Своя сериализация без
+//! зависимостей: мини-JSON (парсер + писатель) и строгая валидация схемы с путями ошибок.
 //!
-//! Схема v1:
+//! Схема v2:
 //! ```json
-//! { "version": 1, "name": "study-07",
+//! { "version": 2, "name": "study-07",
 //!   "camera":  { "pos": [x,y,z], "target": [x,y,z], "fov_y_deg": 50 },
 //!   "sky":     { "sun_az_deg": 140.0, "sun_el_deg": 13.0, "cloud_cover": 0.38,
-//!                "fog": 0.0003, "ambient": 0.22, "exposure": 1.0 },
-//!   "terrain": { "seed": 7, "n": 192, "sea_level": 14, "water": true },
-//!   "boulders":[ { "c": [x,y,z], "r": 18, "albedo": [r,g,b] }, ... ] }
+//!                "fog": 0.00025, "ambient": 0.18, "exposure": 1.0 },
+//!   "terrain": { "seed": 7, "n": 192, "sea_level": 14, "water": true,
+//!                "materials": { "snow_line": [0.68, 0.86], "rock_slope": [0.22, 0.5],
+//!                               "rock_rel": [0.45, 0.8],
+//!                               "grass": {mat}, "sand": {mat}, "rock": {mat}, "snow": {mat} } },
+//!   "objects": [
+//!     { "kind": "sphere", "center": [x,y,z], "r": 10, "material": {mat} },
+//!     { "kind": "box", "center": [x,y,z], "size": [hx,hy,hz], "yaw_deg": 0, "material": {mat} } ] }
 //! ```
-//! Необязательные блоки/поля берутся из `SceneParams::default()`. Неизвестные поля —
-//! ошибка (ловит опечатки). `.bry/.br6` сознательно не поддерживается (закрытый
-//! Axiom-контейнер, см. DECISION.md).
+//! `{mat}` = `{"albedo": [r,g,b], "noise_scale": .0, "noise_amt": .0, "bump": .0,
+//!              "bump_scale": .1, "spec": .0, "gloss": 48.0, "reflect": .0, "emission": [0,0,0]}`
+//! (в JSON все поля материала необязательны, кроме явно указанных — остальные из Material::default()).
+//! v1 (только чтение): `boulders: [{c, r, albedo}]` без материалов террейна.
+//! Неизвестные поля — ошибка. `.bry/.br6` сознательно не поддерживается (см. DECISION.md).
 
 use crate::camera::Camera;
+use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
-use crate::scene::{Scene, SceneParams, Sphere};
+use crate::scene::{Object, Scene, SceneParams, Shape};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+pub const MIN_VERSION: u32 = 1;
 pub const DEFAULT_SCENE_NAME: &str = "study-07";
-pub const MAX_BOULDERS: usize = 64;
+pub const MAX_OBJECTS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraSpec {
@@ -53,24 +62,24 @@ pub struct SceneDoc {
     pub name: String,
     pub camera: CameraSpec,
     pub params: SceneParams,
-    pub boulders: Vec<Sphere>,
+    pub objects: Vec<Object>,
 }
 
 impl SceneDoc {
-    /// Документ из текущих параметров: камера STUDY 07, валуны по умолчанию.
+    /// Документ из текущих параметров: камера STUDY 07, объекты по умолчанию.
     pub fn from_params(p: &SceneParams) -> Self {
         SceneDoc {
             name: DEFAULT_SCENE_NAME.to_string(),
             camera: CameraSpec::study07(),
             params: p.clone(),
-            boulders: p.default_boulders(),
+            objects: p.default_objects(),
         }
     }
 
     /// Собрать Scene + Camera (aspect — от кадра).
     pub fn build(&self, aspect: f32) -> (Scene, Camera) {
         (
-            self.params.build_with_boulders(self.boulders.clone()),
+            self.params.build_with_objects(self.objects.clone()),
             self.camera.to_camera(aspect),
         )
     }
@@ -78,6 +87,7 @@ impl SceneDoc {
     /// Сериализация в JSON (детерминированный порядок полей, короткая запись f32).
     pub fn to_json(&self) -> String {
         let p = &self.params;
+        let tm = &p.terrain_materials;
         let mut s = String::new();
         s.push_str("{\n");
         s.push_str(&format!("  \"version\": {FORMAT_VERSION},\n"));
@@ -93,38 +103,62 @@ impl SceneDoc {
             p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure
         ));
         s.push_str(&format!(
-            "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {}}},\n",
-            p.seed, p.terrain_n, p.sea_level, p.water
+            "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {},\n    \"materials\": {{\"snow_line\": [{}, {}], \"rock_slope\": [{}, {}], \"rock_rel\": [{}, {}],\n",
+            p.seed, p.terrain_n, p.sea_level, p.water,
+            tm.snow_lo, tm.snow_hi, tm.rock_slope_lo, tm.rock_slope_hi, tm.rock_rel_lo, tm.rock_rel_hi
         ));
-        s.push_str("  \"boulders\": [");
-        for (i, b) in self.boulders.iter().enumerate() {
+        for (i, (name, m)) in [("grass", &tm.grass), ("sand", &tm.sand), ("rock", &tm.rock), ("snow", &tm.snow)]
+            .iter()
+            .enumerate()
+        {
+            let sep = if i == 3 { "" } else { "," };
+            s.push_str(&format!("      \"{name}\": {}{sep}\n", mat_json(m)));
+        }
+        s.push_str("    }},\n");
+        s.push_str("  \"objects\": [");
+        for (i, o) in self.objects.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
-            s.push_str(&format!(
-                "\n    {{\"c\": [{}, {}, {}], \"r\": {}, \"albedo\": [{}, {}, {}]}}",
-                b.c.x, b.c.y, b.c.z, b.r, b.albedo.x, b.albedo.y, b.albedo.z
-            ));
+            s.push_str("\n    ");
+            match o.shape {
+                Shape::Sphere { r } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"sphere\", \"center\": [{}, {}, {}], \"r\": {}, \"material\": {}}}",
+                        o.c.x, o.c.y, o.c.z, r, mat_json(&o.material)
+                    ));
+                }
+                Shape::Box { half } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"box\", \"center\": [{}, {}, {}], \"size\": [{}, {}, {}], \"yaw_deg\": {}, \"material\": {}}}",
+                        o.c.x, o.c.y, o.c.z, half.x, half.y, half.z, o.yaw_deg, mat_json(&o.material)
+                    ));
+                }
+            }
         }
-        if !self.boulders.is_empty() {
+        if !self.objects.is_empty() {
             s.push_str("\n  ");
         }
         s.push_str("]\n}\n");
         s
     }
 
-    /// Разбор JSON со строгой проверкой схемы. Ошибка — с путём до поля.
+    /// Разбор JSON со строгой проверкой схемы (v1 и v2). Ошибка — с путём до поля.
     pub fn from_json(text: &str) -> Result<SceneDoc, String> {
         let root = parse_json(text)?;
         let o = as_obj(&root, "корень")?;
-        check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders"], "корень")?;
-
         let ver = want_num(o, "version", "корень")?;
-        if ver != FORMAT_VERSION as f32 {
+        if ver.fract() != 0.0 || ver < MIN_VERSION as f32 || ver > FORMAT_VERSION as f32 {
             return Err(format!(
-                "версия {} не поддерживается (поддерживается {FORMAT_VERSION})",
+                "версия {} не поддерживается (поддерживаются {MIN_VERSION}..{FORMAT_VERSION})",
                 trim_num(ver)
             ));
+        }
+        let v2 = ver == 2.0;
+        if v2 {
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "objects"], "корень")?;
+        } else {
+            check_keys(o, &["version", "name", "camera", "sky", "terrain", "boulders"], "корень")?;
         }
         let name = match get(o, "name") {
             Some(J::Str(s)) => s.clone(),
@@ -178,7 +212,7 @@ impl SceneDoc {
 
         if let Some(te) = get(o, "terrain") {
             let to = as_obj(te, "terrain")?;
-            check_keys(to, &["seed", "n", "sea_level", "water"], "terrain")?;
+            check_keys(to, &["seed", "n", "sea_level", "water", "materials"], "terrain")?;
             p.seed = want_u32(to, "seed", "terrain")?;
             p.terrain_n = want_u32(to, "n", "terrain")? as usize;
             if !(8..=4096).contains(&p.terrain_n) {
@@ -191,15 +225,84 @@ impl SceneDoc {
                     _ => return Err("terrain.water: ожидался true/false".to_string()),
                 };
             }
+            if let Some(mt) = get(to, "materials") {
+                if !v2 {
+                    return Err("terrain.materials: поле появилось в версии 2 (у файла version 1)".to_string());
+                }
+                p.terrain_materials = parse_terrain_materials(mt, "terrain.materials")?;
+            }
         }
 
-        let mut boulders = p.default_boulders();
-        if let Some(bs) = get(o, "boulders") {
+        let mut objects = p.default_objects();
+        if v2 {
+            if let Some(ob) = get(o, "objects") {
+                let J::Arr(items) = ob else {
+                    return Err("objects: ожидался массив".to_string());
+                };
+                if items.len() > MAX_OBJECTS {
+                    return Err(format!("objects: {} > MAX_OBJECTS {MAX_OBJECTS}", items.len()));
+                }
+                let mut v = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    let ctx = format!("objects[{i}]");
+                    let oo = as_obj(it, &ctx)?;
+                    let kind = match get(oo, "kind") {
+                        Some(J::Str(s)) => s.clone(),
+                        Some(_) => return Err(format!("{ctx}.kind: ожидалась строка")),
+                        None => return Err(format!("{ctx}.kind: поле обязательно")),
+                    };
+                    match kind.as_str() {
+                        "sphere" => {
+                            check_keys(oo, &["kind", "center", "r", "material"], &ctx)?;
+                            let c = want_vec3(oo, "center", &ctx)?;
+                            let r = want_num(oo, "r", &ctx)?;
+                            if !(r > 0.0 && r.is_finite()) {
+                                return Err(format!("{ctx}.r: радиус должен быть > 0"));
+                            }
+                            let mat = match get(oo, "material") {
+                                Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+                                None => Material::default(),
+                            };
+                            v.push(Object::sphere(V3::new(c[0], c[1], c[2]), r, mat));
+                        }
+                        "box" => {
+                            check_keys(oo, &["kind", "center", "size", "yaw_deg", "material"], &ctx)?;
+                            let c = want_vec3(oo, "center", &ctx)?;
+                            let sz = want_vec3(oo, "size", &ctx)?;
+                            if sz.iter().any(|v| !(*v > 0.0 && v.is_finite())) {
+                                return Err(format!("{ctx}.size: полуразмеры должны быть > 0"));
+                            }
+                            let yaw = opt_num(oo, "yaw_deg", 0.0, &ctx)?;
+                            if !yaw.is_finite() {
+                                return Err(format!("{ctx}.yaw_deg: не число"));
+                            }
+                            let mat = match get(oo, "material") {
+                                Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+                                None => Material::default(),
+                            };
+                            v.push(Object::boxx(
+                                V3::new(c[0], c[1], c[2]),
+                                V3::new(sz[0], sz[1], sz[2]),
+                                yaw,
+                                mat,
+                            ));
+                        }
+                        other => {
+                            return Err(format!(
+                                "{ctx}.kind: ожидалось \"sphere\" или \"box\", получено «{other}»"
+                            ));
+                        }
+                    }
+                }
+                objects = v;
+            }
+        } else if let Some(bs) = get(o, "boulders") {
+            // v1: [{c, r, albedo}] → сферы с материалом-камнем (тот же albedo)
             let J::Arr(items) = bs else {
                 return Err("boulders: ожидался массив".to_string());
             };
-            if items.len() > MAX_BOULDERS {
-                return Err(format!("boulders: {} > MAX_BOULDERS {MAX_BOULDERS}", items.len()));
+            if items.len() > MAX_OBJECTS {
+                return Err(format!("boulders: {} > MAX_OBJECTS {MAX_OBJECTS}", items.len()));
             }
             let mut v = Vec::with_capacity(items.len());
             for (i, it) in items.iter().enumerate() {
@@ -212,31 +315,157 @@ impl SceneDoc {
                     return Err(format!("{ctx}.r: радиус должен быть > 0"));
                 }
                 let a = want_vec3(bo, "albedo", &ctx)?;
-                v.push(Sphere {
-                    c: V3::new(c[0], c[1], c[2]),
+                v.push(Object::sphere(
+                    V3::new(c[0], c[1], c[2]),
                     r,
-                    albedo: V3::new(a[0], a[1], a[2]),
-                });
+                    Material::boulder().with_albedo(V3::new(a[0], a[1], a[2])),
+                ));
             }
-            boulders = v;
+            objects = v;
         }
         p.terrain_dte = None;
 
-        if !(cam_finite(&camera)) {
+        if !cam_finite(&camera) {
             return Err("camera: нечисловые координаты".to_string());
         }
-        for b in &boulders {
-            if !(b.c.x.is_finite() && b.c.y.is_finite() && b.c.z.is_finite()) {
-                return Err("boulders: нечисловые координаты".to_string());
+        for ob in &objects {
+            if !(ob.c.x.is_finite() && ob.c.y.is_finite() && ob.c.z.is_finite()) {
+                return Err("objects: нечисловые координаты".to_string());
             }
         }
-        Ok(SceneDoc {
-            name,
-            camera,
-            params: p,
-            boulders,
-        })
+        Ok(SceneDoc { name, camera, params: p, objects })
     }
+}
+
+fn mat_json(m: &Material) -> String {
+    format!(
+        "{{\"albedo\": [{}, {}, {}], \"noise_scale\": {}, \"noise_amt\": {}, \"bump\": {}, \"bump_scale\": {}, \"spec\": {}, \"gloss\": {}, \"reflect\": {}, \"emission\": [{}, {}, {}]}}",
+        m.albedo.x, m.albedo.y, m.albedo.z,
+        m.noise_scale, m.noise_amt, m.bump, m.bump_scale, m.spec, m.gloss, m.reflect,
+        m.emission.x, m.emission.y, m.emission.z
+    )
+}
+
+fn parse_material(j: &J, ctx: &str) -> Result<Material, String> {
+    let o = as_obj(j, ctx)?;
+    check_keys(
+        o,
+        &["albedo", "noise_scale", "noise_amt", "bump", "bump_scale", "spec", "gloss", "reflect", "emission"],
+        ctx,
+    )?;
+    let mut m = Material::default();
+    if get(o, "albedo").is_some() {
+        let a = want_vec3(o, "albedo", ctx)?;
+        if a.iter().any(|v| !(*v >= 0.0 && *v <= 8.0 && v.is_finite())) {
+            return Err(format!("{ctx}.albedo: компоненты должны быть 0..8"));
+        }
+        m.albedo = V3::new(a[0], a[1], a[2]);
+    }
+    m.noise_scale = opt_num(o, "noise_scale", m.noise_scale, ctx)?;
+    m.noise_amt = opt_num(o, "noise_amt", m.noise_amt, ctx)?;
+    m.bump = opt_num(o, "bump", m.bump, ctx)?;
+    m.bump_scale = opt_num(o, "bump_scale", m.bump_scale, ctx)?;
+    m.spec = opt_num(o, "spec", m.spec, ctx)?;
+    m.gloss = opt_num(o, "gloss", m.gloss, ctx)?;
+    m.reflect = opt_num(o, "reflect", m.reflect, ctx)?;
+    if get(o, "emission").is_some() {
+        let e = want_vec3(o, "emission", ctx)?;
+        if e.iter().any(|v| !(*v >= 0.0 && *v <= 16.0 && v.is_finite())) {
+            return Err(format!("{ctx}.emission: компоненты должны быть 0..16"));
+        }
+        m.emission = V3::new(e[0], e[1], e[2]);
+    }
+    if !(m.noise_scale >= 0.0 && m.noise_scale <= 100.0) {
+        return Err(format!("{ctx}.noise_scale: нужно 0..100"));
+    }
+    if !(0.0..=1.0).contains(&m.noise_amt) {
+        return Err(format!("{ctx}.noise_amt: нужно 0..1"));
+    }
+    if !(0.0..=4.0).contains(&m.bump) {
+        return Err(format!("{ctx}.bump: нужно 0..4"));
+    }
+    if !(m.bump_scale > 0.0 && m.bump_scale <= 100.0) {
+        return Err(format!("{ctx}.bump_scale: нужно (0..100]"));
+    }
+    if !(0.0..=4.0).contains(&m.spec) {
+        return Err(format!("{ctx}.spec: нужно 0..4"));
+    }
+    if !(1.0..=512.0).contains(&m.gloss) {
+        return Err(format!("{ctx}.gloss: нужно 1..512"));
+    }
+    if !(0.0..=1.0).contains(&m.reflect) {
+        return Err(format!("{ctx}.reflect: нужно 0..1"));
+    }
+    Ok(m)
+}
+
+fn want_pair(o: &[(String, J)], k: &str, ctx: &str) -> Result<[f32; 2], String> {
+    match get(o, k) {
+        Some(J::Arr(a)) if a.len() == 2 => {
+            let mut out = [0.0f32; 2];
+            for (i, v) in a.iter().enumerate() {
+                match v {
+                    J::Num(n) => out[i] = *n as f32,
+                    _ => return Err(format!("{ctx}.{k}[{i}]: ожидалось число")),
+                }
+            }
+            Ok(out)
+        }
+        Some(J::Arr(a)) => Err(format!("{ctx}.{k}: нужно 2 числа, дано {}", a.len())),
+        Some(_) => Err(format!("{ctx}.{k}: ожидался массив [a, b]")),
+        None => Err(format!("{ctx}.{k}: поле обязательно")),
+    }
+}
+
+fn parse_terrain_materials(j: &J, ctx: &str) -> Result<TerrainMaterials, String> {
+    let o = as_obj(j, ctx)?;
+    check_keys(
+        o,
+        &["grass", "sand", "rock", "snow", "snow_line", "rock_slope", "rock_rel"],
+        ctx,
+    )?;
+    let mut tm = TerrainMaterials::default();
+    for (key, slot) in [
+        ("grass", 0usize),
+        ("sand", 1),
+        ("rock", 2),
+        ("snow", 3),
+    ] {
+        if let Some(m) = get(o, key) {
+            let parsed = parse_material(m, &format!("{ctx}.{key}"))?;
+            match slot {
+                0 => tm.grass = parsed,
+                1 => tm.sand = parsed,
+                2 => tm.rock = parsed,
+                _ => tm.snow = parsed,
+            }
+        }
+    }
+    if get(o, "snow_line").is_some() {
+        let [a, b] = want_pair(o, "snow_line", ctx)?;
+        if !(a >= 0.0 && a < b && b <= 2.0) {
+            return Err(format!("{ctx}.snow_line: нужно 0 ≤ lo < hi ≤ 2"));
+        }
+        tm.snow_lo = a;
+        tm.snow_hi = b;
+    }
+    if get(o, "rock_slope").is_some() {
+        let [a, b] = want_pair(o, "rock_slope", ctx)?;
+        if !(a >= 0.0 && a < b && b <= 1.0) {
+            return Err(format!("{ctx}.rock_slope: нужно 0 ≤ lo < hi ≤ 1"));
+        }
+        tm.rock_slope_lo = a;
+        tm.rock_slope_hi = b;
+    }
+    if get(o, "rock_rel").is_some() {
+        let [a, b] = want_pair(o, "rock_rel", ctx)?;
+        if !(a >= 0.0 && a < b && b <= 2.0) {
+            return Err(format!("{ctx}.rock_rel: нужно 0 ≤ lo < hi ≤ 2"));
+        }
+        tm.rock_rel_lo = a;
+        tm.rock_rel_hi = b;
+    }
+    Ok(tm)
 }
 
 fn cam_finite(c: &CameraSpec) -> bool {
@@ -544,12 +773,14 @@ fn want_vec3(o: &[(String, J)], k: &str, ctx: &str) -> Result<[f32; 3], String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::V3;
 
     #[test]
     fn roundtrip_default() {
         let p = SceneParams::default();
         let doc = SceneDoc::from_params(&p);
         let json = doc.to_json();
+        assert!(json.contains("\"version\": 2"));
         let back = SceneDoc::from_json(&json).expect("round-trip обязан разбираться");
         assert_eq!(doc, back);
         // и повторная сериализация совпадает байт-в-байт (детерминизм)
@@ -558,46 +789,103 @@ mod tests {
 
     #[test]
     fn defaults_for_omitted_blocks() {
-        let doc = SceneDoc::from_json("{\"version\": 1}").unwrap();
-        assert_eq!(doc.params.terrain_n, 192);
-        assert_eq!(doc.params.seed, 7);
-        assert_eq!(doc.params.sun_az_deg, 140.0);
-        assert_eq!(doc.camera, CameraSpec::study07());
-        assert_eq!(doc.boulders.len(), 3);
-        assert_eq!(doc.name, "study-07");
+        for ver in ["{\"version\": 2}", "{\"version\": 1}"] {
+            let doc = SceneDoc::from_json(ver).unwrap();
+            assert_eq!(doc.params.terrain_n, 192);
+            assert_eq!(doc.params.seed, 7);
+            assert_eq!(doc.params.sun_az_deg, 140.0);
+            assert_eq!(doc.camera, CameraSpec::study07());
+            assert_eq!(doc.objects.len(), 3);
+            assert_eq!(doc.name, "study-07");
+            assert_eq!(doc.params.terrain_materials, TerrainMaterials::default());
+            // по умолчанию объекты — сферы с материалом-камнем
+            assert!(matches!(doc.objects[0].shape, Shape::Sphere { .. }));
+            assert_eq!(doc.objects[0].material.bump_scale, Material::boulder().bump_scale);
+        }
     }
 
     #[test]
-    fn custom_scene_parses_and_builds() {
+    fn custom_v2_scene_with_box_and_materials() {
         let json = r#"{
-          "version": 1, "name": "острів — тест",
+          "version": 2, "name": "острів — тест",
           "camera": {"pos": [1, 2, 3], "target": [4, 5, 6], "fov_y_deg": 60},
           "sky": {"sun_az_deg": 300, "sun_el_deg": 60, "cloud_cover": 0.1, "fog": 0.0, "ambient": 0.3, "exposure": 1.2},
-          "terrain": {"seed": 42, "n": 32, "sea_level": 5, "water": false},
-          "boulders": [{"c": [10, 20, 30], "r": 4, "albedo": [0.1, 0.2, 0.3]}]
+          "terrain": {"seed": 42, "n": 32, "sea_level": 5, "water": false,
+            "materials": {"snow_line": [0.5, 0.7], "rock_slope": [0.2, 0.4], "rock_rel": [0.4, 0.9],
+              "grass": {"albedo": [0.2, 0.4, 0.1], "noise_amt": 0.1, "bump": 0.3},
+              "snow": {"albedo": [0.9, 0.9, 0.95], "reflect": 0.2}}},
+          "objects": [
+            {"kind": "sphere", "center": [10, 20, 30], "r": 4,
+             "material": {"albedo": [0.95, 0.7, 0.25], "spec": 0.8, "gloss": 96, "reflect": 0.6}},
+            {"kind": "box", "center": [60, 18, 70], "size": [5, 4, 3], "yaw_deg": 30,
+             "material": {"albedo": [0.3, 0.3, 0.3], "bump": 0.5, "bump_scale": 0.2, "emission": [0.5, 0.1, 0.0]}}
+          ]
         }"#;
         let doc = SceneDoc::from_json(json).unwrap();
         assert_eq!(doc.name, "острів — тест");
         assert_eq!(doc.params.seed, 42);
         assert_eq!(doc.params.terrain_n, 32);
         assert!(!doc.params.water);
-        assert_eq!(doc.boulders.len(), 1);
-        assert_eq!(doc.boulders[0].r, 4.0);
+        assert_eq!(doc.params.terrain_materials.grass.albedo, V3::new(0.2, 0.4, 0.1));
+        assert_eq!(doc.params.terrain_materials.snow.reflect, 0.2);
+        assert_eq!(doc.params.terrain_materials.snow_lo, 0.5);
+        assert_eq!(doc.params.terrain_materials.rock_rel_hi, 0.9);
+        assert_eq!(doc.objects.len(), 2);
+        assert_eq!(doc.objects[0].material.reflect, 0.6);
+        assert_eq!(doc.objects[0].material.gloss, 96.0);
+        match doc.objects[1].shape {
+            Shape::Box { half } => {
+                assert_eq!(half, V3::new(5.0, 4.0, 3.0));
+                assert_eq!(doc.objects[1].yaw_deg, 30.0);
+            }
+            _ => panic!("ожидался бокс"),
+        }
+        assert_eq!(doc.objects[1].material.emission, V3::new(0.5, 0.1, 0.0));
+
         let (scene, cam) = doc.build(16.0 / 9.0);
         assert!(scene.water_y.is_none());
-        assert_eq!(scene.boulders.len(), 1);
+        assert_eq!(scene.objects.len(), 2);
+        assert_eq!(scene.materials.len(), 4 + 2);
+        assert_eq!(scene.materials[0], doc.params.terrain_materials.grass);
+        assert_eq!(scene.objects[0].mat_idx, 4);
+        assert_eq!(scene.materials[scene.objects[1].mat_idx].emission, V3::new(0.5, 0.1, 0.0));
         assert_eq!(cam.pos.x, 1.0);
         assert!((cam.aspect - 16.0 / 9.0).abs() < 1e-6);
-        // escaped строка переживает round-trip
+        // escaped строка и материалы переживают round-trip
         let j2 = doc.to_json();
         let back = SceneDoc::from_json(&j2).unwrap();
         assert_eq!(doc.name, back.name);
+        assert_eq!(doc.objects, back.objects);
+        assert_eq!(doc.params.terrain_materials, back.params.terrain_materials);
+    }
+
+    #[test]
+    fn v1_boulders_still_parse() {
+        let json = r#"{
+          "version": 1, "name": "old",
+          "terrain": {"seed": 7, "n": 64, "sea_level": 14, "water": true},
+          "boulders": [{"c": [10, 20, 30], "r": 4, "albedo": [0.1, 0.2, 0.3]}]
+        }"#;
+        let doc = SceneDoc::from_json(json).expect("v1 обязан читаться");
+        assert_eq!(doc.objects.len(), 1);
+        match doc.objects[0].shape {
+            Shape::Sphere { r } => assert_eq!(r, 4.0),
+            _ => panic!("ожидалась сфера"),
+        }
+        assert_eq!(doc.objects[0].material.albedo, V3::new(0.1, 0.2, 0.3));
+        assert_eq!(doc.objects[0].material.noise_scale, Material::boulder().noise_scale);
+        assert_eq!(doc.params.terrain_materials, TerrainMaterials::default());
+        // запись — уже v2, повторно читается
+        let j2 = doc.to_json();
+        assert!(j2.contains("\"version\": 2"));
+        let back = SceneDoc::from_json(&j2).unwrap();
+        assert_eq!(doc, back);
     }
 
     #[test]
     fn errors_have_paths() {
         let cases = [
-            ("{\"version\": 2}", "версия 2"),
+            ("{\"version\": 3}", "версия 3"),
             ("{\"version\": 1, \"terrain\": {\"seed\": 7, \"n\": 99999}}", "terrain.n"),
             ("{\"version\": 1, \"terrain\": {\"seed\": 1.5}}", "terrain.seed"),
             ("{\"version\": 1, \"sky\": {\"exposure\": 0}}", "sky.exposure"),
@@ -610,6 +898,17 @@ mod tests {
             ("[1,2,3]", "корень"),
             ("{\"version\": 1, \"terrain\": {\"seed\": \"7\"}}", "ожидалось число"),
             ("{\"version\": 1, \"terrain\": {\"seed\": 7, \"n\": 64, \"water\": 1}}", "true/false"),
+            // v2-специфичные
+            ("{\"version\": 2, \"boulders\": []}", "неизвестное поле «boulders»"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"cone\", \"center\": [1,2,3]}]}", "sphere\" или \"box"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 0}]}", "objects[0].r"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"box\", \"center\": [1,2,3], \"size\": [1,-2,3]}]}", "objects[0].size"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2], \"r\": 1}]}", "objects[0].center"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 1, \"material\": {\"reflect\": 3}}]}", "reflect"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 1, \"material\": {\"bogus\": 1}}]}", "неизвестное поле «bogus»"),
+            ("{\"version\": 2, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {\"grass\": {\"noise_amt\": 5}}}}", "noise_amt"),
+            ("{\"version\": 2, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {\"snow_line\": [0.9, 0.5]}}}", "snow_line"),
+            ("{\"version\": 1, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {}}}", "версии 2"),
         ];
         for (json, needle) in cases {
             let e = SceneDoc::from_json(json).expect_err(&format!("должно быть ошибкой: {json}"));
@@ -656,7 +955,7 @@ mod tests {
         let p = SceneParams::default();
         let doc = SceneDoc::from_params(&p);
         assert_eq!(doc.camera.to_camera(1.0).pos, V3::new(512.0, 84.0, 1120.0));
-        assert_eq!(doc.boulders.len(), 3);
-        assert!((doc.boulders[0].c.y - (p.sea_level + 5.0)).abs() < 1e-5);
+        assert_eq!(doc.objects.len(), 3);
+        assert!((doc.objects[0].c.y - (p.sea_level + 5.0)).abs() < 1e-5);
     }
 }

@@ -24,13 +24,16 @@ struct Params {
     cam_up: vec4<f32>,
     frame: vec4<f32>,     // w, h, spp, seed
     seeds: vec4<u32>,     // cloud_seed, 0, 0, 0
+    tmat0: vec4<f32>,     // snow_lo, snow_hi, rock_slope_lo, rock_slope_hi
+    tmat1: vec4<f32>,     // rock_rel_lo, rock_rel_hi, 0, 0
 };
 
 @group(0) @binding(0) var<storage, read> g_h: array<f32>;
 @group(0) @binding(1) var<storage, read> g_bmax: array<f32>;
-@group(0) @binding(2) var<storage, read> g_spheres: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> g_objs: array<vec4<f32>>;  // 3 vec4 на объект: [c,kind],[r|half],[sin,cos,mat_idx,0]
 @group(0) @binding(3) var<uniform> U: Params;
 @group(0) @binding(4) var<storage, read_write> g_out: array<u32>;
+@group(0) @binding(5) var<storage, read> g_mats: array<vec4<f32>>;   // 4 vec4 на материал
 
 const INF: f32 = 1e30;
 const EPS_T: f32 = 1e-2;
@@ -354,31 +357,164 @@ fn terrain_intersect(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32) -> f32
     return -1.0;
 }
 
-// ───────────────────────────── сферы ─────────────────────────────
+// ───────────────────────────── материалы и объекты (WP4) ─────────────────────────────
 
-fn sphere_count() -> i32 {
+struct Mat {
+    albedo: vec3<f32>,
+    noise_scale: f32,
+    noise_amt: f32,
+    bump: f32,
+    bump_scale: f32,
+    spec: f32,
+    gloss: f32,
+    reflect: f32,
+    emission: vec3<f32>,
+};
+
+fn mat_at(idx: i32) -> Mat {
+    let a = g_mats[idx * 4];
+    let b = g_mats[idx * 4 + 1];
+    let c = g_mats[idx * 4 + 2];
+    let d = g_mats[idx * 4 + 3];
+    return Mat(a.xyz, a.w, b.x, b.y, b.z, b.w, c.x, c.y, d.xyz);
+}
+
+fn mat_albedo(base: vec3<f32>, ns: f32, na: f32, p: vec3<f32>) -> vec3<f32> {
+    if (ns <= 0.0 || na <= 0.0) {
+        return base;
+    }
+    let nz = fbm2(p.x * ns, p.z * ns + p.y * (ns * 0.5), 4u, 77u, 2.0, 0.5);
+    let f = 1.0 + na * (2.0 * nz - 1.0);
+    return max(base * f, vec3<f32>(0.0));
+}
+
+fn bump_h(p: vec3<f32>, s: f32) -> f32 {
+    return fbm2(p.x * s, p.z * s + p.y * (s * 0.5), 3u, 131u, 2.1, 0.55);
+}
+
+fn bump_n(p: vec3<f32>, n: vec3<f32>, bump: f32, s_in: f32) -> vec3<f32> {
+    if (bump <= 1e-4) {
+        return n;
+    }
+    let s = max(s_in, 1e-4);
+    let e = 0.5 / s;
+    let hx = bump_h(p + vec3<f32>(e, 0.0, 0.0), s) - bump_h(p - vec3<f32>(e, 0.0, 0.0), s);
+    let hz = bump_h(p + vec3<f32>(0.0, 0.0, e), s) - bump_h(p - vec3<f32>(0.0, 0.0, e), s);
+    let nn = normalize(vec3<f32>(n.x - bump * hx, n.y, n.z - bump * hz));
+    if (nn.y < 0.05) {
+        return normalize(vec3<f32>(nn.x, 0.05, nn.z));
+    }
+    return nn;
+}
+
+fn object_count() -> i32 {
     return i32(U.sky2.z);
 }
 
-fn sphere_intersect(i: i32, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
-    let c = g_spheres[i * 2];
-    let oc = o - c.xyz;
-    let b = dot(oc, d);
-    let cc = dot(oc, oc) - c.w * c.w;
-    let disc = b * b - cc;
-    if (disc < 0.0) {
-        return -1.0;
+struct ObjHit {
+    ok: bool,
+    t: f32,
+    n: vec3<f32>,
+};
+
+fn obj_miss() -> ObjHit {
+    return ObjHit(false, -1.0, vec3<f32>(0.0, 1.0, 0.0));
+}
+
+fn object_hit(i: i32, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> ObjHit {
+    let p0 = g_objs[i * 3];
+    let p1 = g_objs[i * 3 + 1];
+    let p2 = g_objs[i * 3 + 2];
+    let c = p0.xyz;
+    if (p0.w < 0.5) {
+        // сфера: p1.x = r
+        let r = p1.x;
+        let oc = o - c;
+        let b = dot(oc, d);
+        let cc = dot(oc, oc) - r * r;
+        let disc = b * b - cc;
+        if (disc < 0.0) {
+            return obj_miss();
+        }
+        let sq = sqrt(disc);
+        let t1 = -b - sq;
+        if (t1 > tmin && t1 < tmax) {
+            return ObjHit(true, t1, normalize(o + d * t1 - c));
+        }
+        let t2 = -b + sq;
+        if (t2 > tmin && t2 < tmax) {
+            return ObjHit(true, t2, normalize(o + d * t2 - c));
+        }
+        return obj_miss();
     }
-    let sq = sqrt(disc);
-    let t1 = -b - sq;
-    if (t1 > tmin && t1 < tmax) {
-        return t1;
+    // бокс: p1.xyz = полуразмеры, p2.x = sin(yaw), p2.y = cos(yaw)
+    let sy = p2.x;
+    let cy = p2.y;
+    let rel = o - c;
+    let lo = vec3<f32>(cy * rel.x - sy * rel.z, rel.y, sy * rel.x + cy * rel.z);
+    let ld = vec3<f32>(cy * d.x - sy * d.z, d.y, sy * d.x + cy * d.z);
+    var la = array<f32, 3>(lo.x, lo.y, lo.z);
+    var da = array<f32, 3>(ld.x, ld.y, ld.z);
+    var ha = array<f32, 3>(p1.x, p1.y, p1.z);
+    var t_enter = -1e30;
+    var t_exit = 1e30;
+    var enter_axis = 0;
+    var exit_axis = 0;
+    for (var k = 0; k < 3; k++) {
+        if (abs(da[k]) < 1e-9) {
+            if (abs(la[k]) > ha[k]) {
+                return obj_miss();
+            }
+        } else {
+            let inv = 1.0 / da[k];
+            var t1 = (-ha[k] - la[k]) * inv;
+            var t2 = (ha[k] - la[k]) * inv;
+            if (t1 > t2) {
+                let tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+            }
+            if (t1 > t_enter) {
+                t_enter = t1;
+                enter_axis = k;
+            }
+            if (t2 < t_exit) {
+                t_exit = t2;
+                exit_axis = k;
+            }
+        }
     }
-    let t2 = -b + sq;
-    if (t2 > tmin && t2 < tmax) {
-        return t2;
+    if (t_enter > t_exit) {
+        return obj_miss();
     }
-    return -1.0;
+    var t_hit = -1.0;
+    var axis = 0;
+    var sgnv = 1.0;
+    if (t_enter > tmin && t_enter < tmax) {
+        axis = enter_axis;
+        t_hit = t_enter;
+        if (da[axis] >= 0.0) {
+            sgnv = -1.0;
+        }
+    } else if (t_exit > tmin && t_exit < tmax && t_enter <= tmin) {
+        axis = exit_axis;
+        t_hit = t_exit;
+        if (da[axis] < 0.0) {
+            sgnv = -1.0;
+        }
+    } else {
+        return obj_miss();
+    }
+    var ln = vec3<f32>(0.0, 0.0, 0.0);
+    if (axis == 0) {
+        ln.x = sgnv;
+    } else if (axis == 1) {
+        ln.y = sgnv;
+    } else {
+        ln.z = sgnv;
+    }
+    let nw = vec3<f32>(cy * ln.x + sy * ln.z, ln.y, -sy * ln.x + cy * ln.z);
+    return ObjHit(true, t_hit, nw);
 }
 
 // ───────────────────────────── небо и свет ─────────────────────────────
@@ -432,8 +568,8 @@ fn occluded(o: vec3<f32>, d: vec3<f32>) -> bool {
     if (terrain_intersect(o, d, 0.05, 1e5) >= 0.0) {
         return true;
     }
-    for (var i = 0; i < sphere_count(); i++) {
-        if (sphere_intersect(i, o, d, 0.05, 1e5) >= 0.0) {
+    for (var i = 0; i < object_count(); i++) {
+        if (object_hit(i, o, d, 0.05, 1e5).ok) {
             return true;
         }
     }
@@ -451,67 +587,83 @@ fn has_water() -> bool {
     return U.dims2.w < 1e20;
 }
 
-fn fog(col: vec3<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
-    let density = U.sky2.x;
-    if (density <= 0.0) {
-        return col;
-    }
-    let f = min(1.0 - exp(-density * t), 0.92);
-    let hd = normalize(vec3<f32>(d.x, 0.035, d.z));
-    let fc = sky_radiance(hd);
-    return mix(col, fc, f);
-}
 
 // ───────────────────────────── шейдинг поверхностей ─────────────────────────────
 
-fn shade_terrain(p: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
-    let n = normal_at(p.x, p.z);
-    let slope = 1.0 - n.y;
-    let sea = water_y();
-    let rel = clamp((p.y - sea) / 125.0, 0.0, 1.0);
-    let rock = vec3<f32>(0.17, 0.145, 0.12);
-    let grass = vec3<f32>(0.09, 0.20, 0.05);
-    let sand = vec3<f32>(0.45, 0.37, 0.25);
-    let snow = vec3<f32>(0.86, 0.88, 0.93);
+struct Surf {
+    direct: vec3<f32>,
+    refl: f32,
+    rdir: vec3<f32>,
+    n: vec3<f32>,
+};
 
-    var albedo = mix(grass, sand, 1.0 - sstep(0.0, 0.10, rel));
-    let m = fbm2(p.x * 0.013, p.z * 0.013, 4u, 77u, 2.0, 0.5);
-    albedo = albedo * (0.72 + 0.56 * m);
-    let rock_w = max(sstep(0.22, 0.50, slope), sstep(0.45, 0.80, rel));
-    albedo = mix(albedo, rock, rock_w);
-    let snow_w = sstep(0.68, 0.86, rel) * (1.0 - sstep(0.30, 0.55, slope));
-    albedo = mix(albedo, snow, snow_w);
-    let grain = fbm2(p.x * 0.09, p.z * 0.09, 3u, 131u, 2.1, 0.55);
-    albedo = albedo * (0.86 + 0.28 * grain);
-
+fn lit_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, albedo: vec3<f32>, spec: f32, gloss: f32, emission: vec3<f32>) -> vec3<f32> {
     let sun = U.sun.xyz;
     let ndl = max(dot(n, sun), 0.0);
-    var direct = vec3<f32>(0.0);
+    var vis = 0.0;
     if (ndl > 0.0 && !occluded(p + n * 0.05, sun)) {
-        direct = U.sun_color.rgb * (U.sun.w * ndl);
+        vis = 1.0;
     }
-    let amb = hemisphere(n);
-    let col = albedo * (direct + amb);
-    return fog(col, rd, t);
-}
-
-fn shade_sphere(i: i32, p: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
-    let c = g_spheres[i * 2];
-    let alb = g_spheres[i * 2 + 1].xyz;
-    let n = normalize(p - c.xyz);
-    let sun = U.sun.xyz;
-    let ndl = max(dot(n, sun), 0.0);
-    var direct = vec3<f32>(0.0);
-    if (ndl > 0.0 && !occluded(p + n * 0.05, sun)) {
-        direct = U.sun_color.rgb * (U.sun.w * ndl);
-    }
-    let m = fbm2(p.x * 0.11, p.y * 0.11 + p.z * 0.07, 4u, 55u, 2.0, 0.55);
-    let albedo = alb * (0.70 + 0.60 * m);
+    let direct = U.sun_color.rgb * (U.sun.w * ndl * vis);
     let amb = hemisphere(n);
     let hv = normalize(sun + (-rd));
-    let spec = pow(max(dot(n, hv), 0.0), 48.0) * 0.35;
-    let col = albedo * (direct + amb) + U.sun_color.rgb * (spec * U.sun.w * 0.25);
-    return fog(col, rd, t);
+    var sp = 0.0;
+    if (spec > 0.0 && vis > 0.0) {
+        sp = pow(max(dot(n, hv), 0.0), clamp(gloss, 1.0, 512.0)) * spec * U.sun.w * 0.25;
+    }
+    return albedo * (direct + amb) + U.sun_color.rgb * sp + emission;
+}
+
+fn shade_terrain(p: vec3<f32>, rd: vec3<f32>) -> Surf {
+    let n0 = normal_at(p.x, p.z);
+    let slope = 1.0 - n0.y;
+    let sea = water_y();
+    let rel = clamp((p.y - sea) / 125.0, 0.0, 1.0);
+    let mg = mat_at(0);
+    let ms = mat_at(1);
+    let mr = mat_at(2);
+    let mn = mat_at(3);
+    let sand_w = 1.0 - sstep(0.0, 0.10, rel);
+    let rock_w = max(sstep(U.tmat0.z, U.tmat0.w, slope), sstep(U.tmat1.x, U.tmat1.y, rel));
+    let snow_w = sstep(U.tmat0.x, U.tmat0.y, rel) * (1.0 - sstep(0.30, 0.55, slope));
+    let k_r = 1.0 - rock_w;
+    let k_n = 1.0 - snow_w;
+    let w_g = (1.0 - sand_w) * k_r * k_n;
+    let w_s = sand_w * k_r * k_n;
+    let w_r = rock_w * k_n;
+    let w_n = snow_w;
+    var albedo = vec3<f32>(0.0);
+    if (w_g > 0.004) {
+        albedo = albedo + mat_albedo(mg.albedo, mg.noise_scale, mg.noise_amt, p) * w_g;
+    }
+    if (w_s > 0.004) {
+        albedo = albedo + mat_albedo(ms.albedo, ms.noise_scale, ms.noise_amt, p) * w_s;
+    }
+    if (w_r > 0.004) {
+        albedo = albedo + mat_albedo(mr.albedo, mr.noise_scale, mr.noise_amt, p) * w_r;
+    }
+    if (w_n > 0.004) {
+        albedo = albedo + mat_albedo(mn.albedo, mn.noise_scale, mn.noise_amt, p) * w_n;
+    }
+    let grain = bump_h(p, 0.09);
+    albedo = albedo * (0.86 + 0.28 * grain);
+    let bump = mix(mix(mix(mg.bump, ms.bump, sand_w), mr.bump, rock_w), mn.bump, snow_w);
+    let bscale = mix(mix(mix(mg.bump_scale, ms.bump_scale, sand_w), mr.bump_scale, rock_w), mn.bump_scale, snow_w);
+    let spec = mix(mix(mix(mg.spec, ms.spec, sand_w), mr.spec, rock_w), mn.spec, snow_w);
+    let gloss = mix(mix(mix(mg.gloss, ms.gloss, sand_w), mr.gloss, rock_w), mn.gloss, snow_w);
+    let refl = mix(mix(mix(mg.reflect, ms.reflect, sand_w), mr.reflect, rock_w), mn.reflect, snow_w);
+    let emis = mix(mix(mix(mg.emission, ms.emission, sand_w), mr.emission, rock_w), mn.emission, snow_w);
+    let n = bump_n(p, n0, bump, bscale);
+    let direct = lit_surface(p, n, rd, albedo, spec, gloss, emis);
+    return Surf(direct, refl, reflect(rd, n), n);
+}
+
+fn shade_object(i: i32, p: vec3<f32>, n_geom: vec3<f32>, rd: vec3<f32>) -> Surf {
+    let m = mat_at(i32(g_objs[i * 3 + 2].z));
+    let n = bump_n(p, n_geom, m.bump, m.bump_scale);
+    let albedo = mat_albedo(m.albedo, m.noise_scale, m.noise_amt, p);
+    let direct = lit_surface(p, n, rd, albedo, m.spec, m.gloss, m.emission);
+    return Surf(direct, m.reflect, reflect(rd, n), n);
 }
 
 fn ripple_h(x: f32, z: f32) -> f32 {
@@ -530,25 +682,32 @@ fn water_normal(p: vec3<f32>) -> vec3<f32> {
 
 struct Hit {
     t: f32,
-    kind: i32, // 0 небо, 1 рельеф, 2 сфера, 3 вода
+    kind: i32, // 0 небо, 1 рельеф, 2 сфера, 3 вода, 4 бокс
     sidx: i32,
+    n: vec3<f32>,
 };
 
 fn find_hit(o: vec3<f32>, d: vec3<f32>) -> Hit {
     var best = INF;
     var kind = 0;
     var sidx = -1;
+    var hn = vec3<f32>(0.0, 1.0, 0.0);
     let tt = terrain_intersect(o, d, EPS_T, 1e5);
     if (tt >= 0.0) {
         best = tt;
         kind = 1;
     }
-    for (var i = 0; i < sphere_count(); i++) {
-        let ts = sphere_intersect(i, o, d, EPS_T, best);
-        if (ts >= 0.0) {
-            best = ts;
-            kind = 2;
+    for (var i = 0; i < object_count(); i++) {
+        let oh = object_hit(i, o, d, EPS_T, best);
+        if (oh.ok) {
+            best = oh.t;
             sidx = i;
+            hn = oh.n;
+            if (g_objs[i * 3].w < 0.5) {
+                kind = 2;
+            } else {
+                kind = 4;
+            }
         }
     }
     if (has_water()) {
@@ -561,63 +720,86 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> Hit {
             }
         }
     }
-    return Hit(best, kind, sidx);
+    return Hit(best, kind, sidx, hn);
 }
 
-fn shade_nonwater(h: Hit, o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
-    let p = o + d * h.t;
-    if (h.kind == 1) {
-        return shade_terrain(p, d, h.t);
+struct FogT {
+    tf: f32,
+    fc: vec3<f32>,
+};
+
+fn fog_terms(d: vec3<f32>, t: f32) -> FogT {
+    let density = U.sky2.x;
+    if (density <= 0.0) {
+        return FogT(0.0, vec3<f32>(0.0));
     }
-    if (h.kind == 2) {
-        return shade_sphere(h.sidx, p, d, h.t);
-    }
-    return sky_radiance(d);
+    let tf = min(1.0 - exp(-density * t), 0.92);
+    let hd = normalize(vec3<f32>(d.x, 0.035, d.z));
+    return FogT(tf, sky_radiance(hd));
 }
 
-// Первичный луч + до 2 отражений воды (итеративно, без рекурсии).
+// Первичный луч + отражения (вода по Френелю; материалы с reflect) — итеративно, без рекурсии.
+// Композиция слоёв: итог = a + b·(дальнейший путь); каждый слой даёт (1-r)·direct·(1-tf)+fc·tf.
 fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
     var o = o0;
     var d = d0;
-    var acc_a = vec3<f32>(0.0);
-    var acc_b = vec3<f32>(1.0);
+    var a = vec3<f32>(0.0);
+    var b = 1.0;
     var depth = 0u;
-    for (var step = 0; step < 3; step++) {
+    for (var step = 0; step < 5; step++) {
         let h = find_hit(o, d);
-        if (h.kind != 3) {
-            return acc_a + acc_b * shade_nonwater(h, o, d);
+        if (h.kind == 0) {
+            return a + b * sky_radiance(d);
         }
         let p = o + d * h.t;
-        let n = water_normal(p);
-        let cosi = max(dot(-d, n), 0.0);
-        let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
-        let rdir = reflect(d, n);
-        let deep = vec3<f32>(0.004, 0.020, 0.032);
-        let sd = max(dot(rdir, U.sun.xyz), 0.0);
-        let glint = U.sun_color.rgb * ((pow(sd, 700.0) * 14.0 + pow(sd, 60.0) * 0.20) * U.sun.w);
-        let base = deep * (1.0 - fres) + glint;
-        let density = U.sky2.x;
-        var tf = 0.0;
-        var fc = vec3<f32>(0.0);
-        if (density > 0.0) {
-            tf = min(1.0 - exp(-density * h.t), 0.92);
-            fc = sky_radiance(normalize(vec3<f32>(d.x, 0.035, d.z)));
+        let ft = fog_terms(d, h.t);
+        if (h.kind == 3) {
+            // вода: Френель + отражение
+            let n = water_normal(p);
+            let cosi = max(dot(-d, n), 0.0);
+            let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
+            let rdir = reflect(d, n);
+            let deep = vec3<f32>(0.004, 0.020, 0.032);
+            let sd = max(dot(rdir, U.sun.xyz), 0.0);
+            let glint = U.sun_color.rgb * ((pow(sd, 700.0) * 14.0 + pow(sd, 60.0) * 0.20) * U.sun.w);
+            let base = deep * (1.0 - fres) + glint;
+            let layer_a = base * (1.0 - ft.tf) + ft.fc * ft.tf;
+            let layer_b = fres * (1.0 - ft.tf);
+            a = a + b * layer_a;
+            b = b * layer_b;
+            if (rdir.y <= 0.0) {
+                return a + b * vec3<f32>(0.02, 0.05, 0.07);
+            }
+            if (depth >= 2u) {
+                return a + b * sky_radiance(rdir);
+            }
+            o = p + vec3<f32>(0.0, 0.05, 0.0);
+            d = rdir;
+            depth = depth + 1u;
+            continue;
         }
-        let layer_a = base * (1.0 - tf) + fc * tf;
-        let layer_b = fres * (1.0 - tf);
-        acc_a = acc_a + acc_b * layer_a;
-        acc_b = acc_b * layer_b;
-        if (rdir.y <= 0.0) {
-            return acc_a + acc_b * vec3<f32>(0.02, 0.05, 0.07);
+        // рельеф (1) или объект (2 сфера / 4 бокс)
+        var sf: Surf;
+        if (h.kind == 1) {
+            sf = shade_terrain(p, d);
+        } else {
+            sf = shade_object(h.sidx, p, h.n, d);
         }
-        if (depth >= 2u) {
-            return acc_a + acc_b * sky_radiance(rdir);
+        var r_eff = 0.0;
+        if (depth < 2u && sf.refl > 1e-3) {
+            r_eff = clamp(sf.refl, 0.0, 1.0);
         }
-        o = p + vec3<f32>(0.0, 0.05, 0.0);
-        d = rdir;
+        let layer_a = sf.direct * (1.0 - r_eff) * (1.0 - ft.tf) + ft.fc * ft.tf;
+        a = a + b * layer_a;
+        b = b * r_eff * (1.0 - ft.tf);
+        if (r_eff <= 1e-4) {
+            return a;
+        }
+        o = p + sf.n * 0.05;
+        d = sf.rdir;
         depth = depth + 1u;
     }
-    return acc_a;
+    return a + b * sky_radiance(d);
 }
 
 // ───────────────────────────── тонмаппинг и точка входа ─────────────────────────────

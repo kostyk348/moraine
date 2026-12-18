@@ -1,41 +1,170 @@
 //! Описание сцены: параметры (SceneParams) + собранные данные (Scene: террейн, вода,
-//! небо, примитивы). Модуль собирает данные, но не рендерит; рендер знает сцену через
-//! эти поля. Слайдеры GUI и флаги CLI меняют только `SceneParams`.
+//! небо, объекты, материалы). Модуль собирает данные, но не рендерит; рендер знает сцену
+//! через эти поля. Слайдеры GUI и флаги CLI меняют только `SceneParams`/объекты.
 
+use crate::dte::DteGraph;
+use crate::material::TerrainMaterials;
+use crate::material::{Material, LAYER_GRASS, LAYER_ROCK, LAYER_SAND, LAYER_SNOW};
 use crate::math::{Ray, V3};
 use crate::noise::{fbm2, ridged2};
-use crate::dte::DteGraph;
 use crate::sky::Sky;
 use crate::terrain::HeightField;
 
+/// Форма объекта сцены (WP4): сфера или повёрнутый вокруг Y ящик.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Sphere {
-    pub c: V3,
-    pub r: f32,
-    pub albedo: V3,
+pub enum Shape {
+    Sphere { r: f32 },
+    /// Полуразмеры (hx, hy, hz); ящик может быть повёрнут на yaw_deg вокруг Y.
+    Box { half: V3 },
 }
 
-impl Sphere {
-    /// Ближайшее пересечение в (tmin, tmax). O(1).
-    #[inline]
-    pub fn intersect(&self, ray: &Ray, tmin: f32, tmax: f32) -> Option<f32> {
-        let oc = ray.o - self.c;
-        let b = oc.dot(ray.d);
-        let cc = oc.dot(oc) - self.r * self.r;
-        let disc = b * b - cc;
-        if disc < 0.0 {
-            return None;
+/// Объект сцены: геометрия + материал (inline; в Scene получает индекс материала).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub c: V3,
+    pub shape: Shape,
+    /// Поворот вокруг Y в градусах (для сферы игнорируется).
+    pub yaw_deg: f32,
+    pub material: Material,
+    /// Индекс в `Scene.materials`; выставляется при сборке сцены (в документе 0).
+    pub mat_idx: usize,
+}
+
+impl Object {
+    pub fn sphere(c: V3, r: f32, material: Material) -> Self {
+        Object { c, shape: Shape::Sphere { r }, yaw_deg: 0.0, material, mat_idx: 0 }
+    }
+    pub fn boxx(c: V3, half: V3, yaw_deg: f32, material: Material) -> Self {
+        Object { c, shape: Shape::Box { half }, yaw_deg, material, mat_idx: 0 }
+    }
+    /// Код типа для kind-карты: 2 — сфера, 4 — бокс (0 небо, 1 рельеф, 3 вода).
+    pub fn kind_id(&self) -> u8 {
+        match self.shape {
+            Shape::Sphere { .. } => 2,
+            Shape::Box { .. } => 4,
         }
-        let sq = disc.sqrt();
-        let t1 = -b - sq;
-        if t1 > tmin && t1 < tmax {
-            return Some(t1);
+    }
+    /// Габаритный радиус (для отбраковки/камеры).
+    pub fn bound_r(&self) -> f32 {
+        match self.shape {
+            Shape::Sphere { r } => r,
+            Shape::Box { half } => half.len(),
         }
-        let t2 = -b + sq;
-        if t2 > tmin && t2 < tmax {
-            return Some(t2);
+    }
+
+    /// Ближайшее пересечение луча с объектом в (tmin, tmax): (t, нормаль в точке входа).
+    /// O(1): сфера — квадратное уравнение; бокс — slab-тест в локальной системе (поворот -yaw).
+    pub fn hit(&self, ray: &Ray, tmin: f32, tmax: f32) -> Option<(f32, V3)> {
+        match self.shape {
+            Shape::Sphere { r } => {
+                let oc = ray.o - self.c;
+                let b = oc.dot(ray.d);
+                let cc = oc.dot(oc) - r * r;
+                let disc = b * b - cc;
+                if disc < 0.0 {
+                    return None;
+                }
+                let sq = disc.sqrt();
+                let t1 = -b - sq;
+                if t1 > tmin && t1 < tmax {
+                    return Some((t1, (ray.o + ray.d * t1 - self.c).norm()));
+                }
+                let t2 = -b + sq;
+                if t2 > tmin && t2 < tmax {
+                    return Some((t2, (ray.o + ray.d * t2 - self.c).norm()));
+                }
+                None
+            }
+            Shape::Box { half } => {
+                let yaw = self.yaw_deg.to_radians();
+                let (s, c) = (yaw.sin(), yaw.cos());
+                let rel = ray.o - self.c;
+                // мир → локаль: поворот на -yaw вокруг Y
+                let lo = V3::new(c * rel.x - s * rel.z, rel.y, s * rel.x + c * rel.z);
+                let ld = V3::new(c * ray.d.x - s * ray.d.z, ray.d.y, s * ray.d.x + c * ray.d.z);
+                let lo_a = [lo.x, lo.y, lo.z];
+                let ld_a = [ld.x, ld.y, ld.z];
+                let h_a = [half.x, half.y, half.z];
+                let mut t_enter = f32::NEG_INFINITY;
+                let mut t_exit = f32::INFINITY;
+                let mut enter_axis = 0usize;
+                let mut exit_axis = 0usize;
+                for i in 0..3 {
+                    if ld_a[i].abs() < 1e-9 {
+                        if lo_a[i].abs() > h_a[i] {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let inv = 1.0 / ld_a[i];
+                    let mut t1 = (-h_a[i] - lo_a[i]) * inv;
+                    let mut t2 = (h_a[i] - lo_a[i]) * inv;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    if t1 > t_enter {
+                        t_enter = t1;
+                        enter_axis = i;
+                    }
+                    if t2 < t_exit {
+                        t_exit = t2;
+                        exit_axis = i;
+                    }
+                }
+                if t_enter > t_exit {
+                    return None;
+                }
+                // нормаль в локальных координатах: по оси входа (снаружи) или выхода (изнутри)
+                let (t_hit, axis, sign) = if t_enter > tmin && t_enter < tmax {
+                    (t_enter, enter_axis, -if ld_a[enter_axis] >= 0.0 { 1.0 } else { -1.0 })
+                } else if t_exit > tmin && t_exit < tmax && t_enter <= tmin {
+                    (t_exit, exit_axis, if ld_a[exit_axis] >= 0.0 { 1.0 } else { -1.0 })
+                } else {
+                    return None;
+                };
+                let mut ln = V3::default();
+                match axis {
+                    0 => ln.x = sign,
+                    1 => ln.y = sign,
+                    _ => ln.z = sign,
+                }
+                // локаль → мир: поворот на +yaw вокруг Y
+                let nw = V3::new(c * ln.x + s * ln.z, ln.y, -s * ln.x + c * ln.z);
+                Some((t_hit, nw))
+            }
         }
-        None
+    }
+
+    /// Нормаль в точке p без возмущения (для сферы — радиальная; для бокса — по грани).
+    pub fn normal_at(&self, p: V3) -> V3 {
+        match self.shape {
+            Shape::Sphere { .. } => (p - self.c).norm(),
+            Shape::Box { half } => {
+                let yaw = self.yaw_deg.to_radians();
+                let (s, c) = (yaw.sin(), yaw.cos());
+                let rel = p - self.c;
+                let lo = V3::new(c * rel.x - s * rel.z, rel.y, s * rel.x + c * rel.z);
+                let q = V3::new(
+                    (lo.x / half.x.max(1e-6)).abs(),
+                    (lo.y / half.y.max(1e-6)).abs(),
+                    (lo.z / half.z.max(1e-6)).abs(),
+                );
+                let (ax, sg) = if q.x >= q.y && q.x >= q.z {
+                    (0usize, if lo.x >= 0.0 { 1.0 } else { -1.0 })
+                } else if q.y >= q.z {
+                    (1usize, if lo.y >= 0.0 { 1.0 } else { -1.0 })
+                } else {
+                    (2usize, if lo.z >= 0.0 { 1.0 } else { -1.0 })
+                };
+                let mut ln = V3::default();
+                match ax {
+                    0 => ln.x = sg,
+                    1 => ln.y = sg,
+                    _ => ln.z = sg,
+                }
+                V3::new(c * ln.x + s * ln.z, ln.y, -s * ln.x + c * ln.z)
+            }
+        }
     }
 }
 
@@ -43,17 +172,21 @@ pub struct Scene {
     pub terrain: HeightField,
     pub water_y: Option<f32>,
     pub sky: Sky,
-    pub boulders: Vec<Sphere>,
+    /// Объекты сцены (валуны/скалы/ящики); у каждого mat_idx в `materials`.
+    pub objects: Vec<Object>,
+    /// Материалы: [0..4] — слои рельефа (grass, sand, rock, snow), далее — материалы объектов.
+    pub materials: Vec<Material>,
+    /// Пороги смешения слоёв рельефа.
+    pub tmats: TerrainMaterials,
     pub seed: u32,
 }
 
 /// Параметры сцены — то, что крутят слайдеры GUI и флаги CLI.
-/// Значения по умолчанию воспроизводят исходный кадр STUDY 07 (docs/frame.png).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneParams {
     pub seed: u32,
     pub terrain_n: usize,
-    /// Азимут солнца, градусы: 0° = +X, 90° = +Z. 128.2° — слева-сзади от камеры.
+    /// Азимут солнца, градусы: 0° = +X, 90° = +Z.
     pub sun_az_deg: f32,
     /// Высота солнца над горизонтом, градусы.
     pub sun_el_deg: f32,
@@ -66,6 +199,8 @@ pub struct SceneParams {
     pub ambient: f32,
     /// DTE-граф рельефа (WP3): если задан — высоты из 16-битной карты графа (dte.rs).
     pub terrain_dte: Option<DteGraph>,
+    /// Материалы слоёв рельефа и пороги их смешения (WP4).
+    pub terrain_materials: TerrainMaterials,
 }
 
 impl Default for SceneParams {
@@ -82,6 +217,7 @@ impl Default for SceneParams {
             exposure: 1.0,
             ambient: 0.18,
             terrain_dte: None,
+            terrain_materials: TerrainMaterials::default(),
         }
     }
 }
@@ -95,17 +231,19 @@ impl SceneParams {
     }
 
     /// Скалы по умолчанию: три тёмных сферы у южного берега (привязаны к уровню моря).
-    pub fn default_boulders(&self) -> Vec<Sphere> {
+    pub fn default_objects(&self) -> Vec<Object> {
         let sea = self.sea_level;
+        let base = Material::boulder();
         vec![
-            Sphere { c: V3::new(408.0, sea + 5.0, 896.0), r: 10.0, albedo: V3::new(0.12, 0.11, 0.10) },
-            Sphere { c: V3::new(442.0, sea + 2.5, 922.0), r: 5.5, albedo: V3::new(0.10, 0.095, 0.09) },
-            Sphere { c: V3::new(372.0, sea + 2.0, 934.0), r: 4.2, albedo: V3::new(0.11, 0.10, 0.095) },
+            Object::sphere(V3::new(408.0, sea + 5.0, 896.0), 10.0, base.with_albedo(V3::new(0.12, 0.11, 0.10))),
+            Object::sphere(V3::new(442.0, sea + 2.5, 922.0), 5.5, base.with_albedo(V3::new(0.10, 0.095, 0.09))),
+            Object::sphere(V3::new(372.0, sea + 2.0, 934.0), 4.2, base.with_albedo(V3::new(0.11, 0.10, 0.095))),
         ]
     }
 
-    /// Собрать сцену из параметров: рельеф (DTE или встроенный остров) → небо → примитивы.
-    pub fn build_with_boulders(&self, boulders: Vec<Sphere>) -> Scene {
+    /// Собрать сцену из параметров: рельеф (DTE или встроенный остров) → небо → объекты.
+    /// O(N²·octaves) на рельеф; материалы объектов получают индексы в Scene.materials.
+    pub fn build_with_objects(&self, objects: Vec<Object>) -> Scene {
         let size = 1024.0f32;
         let seed = self.seed;
         let terrain = match &self.terrain_dte {
@@ -128,18 +266,32 @@ impl SceneParams {
             cloud_seed: seed ^ 0x51ED_270B,
             cloud_drift: 0.35,
         };
+        let tm = self.terrain_materials;
+        let mut materials = vec![tm.grass, tm.sand, tm.rock, tm.snow];
+        debug_assert_eq!(LAYER_GRASS, 0);
+        debug_assert_eq!(LAYER_SAND, 1);
+        debug_assert_eq!(LAYER_ROCK, 2);
+        debug_assert_eq!(LAYER_SNOW, 3);
+        let mut objects = objects;
+        objects.truncate(64);
+        for o in &mut objects {
+            o.mat_idx = materials.len();
+            materials.push(o.material);
+        }
         Scene {
             terrain,
             water_y: if self.water { Some(sea) } else { None },
             sky,
-            boulders,
+            objects,
+            materials,
+            tmats: tm,
             seed,
         }
     }
 
-    /// Сцена с валунами по умолчанию.
+    /// Сцена с объектами по умолчанию.
     pub fn build(&self) -> Scene {
-        self.build_with_boulders(self.default_boulders())
+        self.build_with_objects(self.default_objects())
     }
 }
 
@@ -163,33 +315,59 @@ pub fn terrain_height(x: f32, z: f32, size: f32, seed: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Ray;
 
     #[test]
-    fn sphere_intersect_hits_and_misses() {
-        let s = Sphere {
-            c: V3::new(0.0, 0.0, 0.0),
-            r: 1.0,
-            albedo: V3::splat(0.5),
-        };
+    fn sphere_hit_and_miss() {
+        let o = Object::sphere(V3::new(0.0, 0.0, 0.0), 1.0, Material::new(V3::splat(0.5)));
         let hit = Ray::new(V3::new(0.0, 0.0, 5.0), V3::new(0.0, 0.0, -1.0));
-        let t = s.intersect(&hit, 1e-3, 1e3).expect("должен попасть");
+        let (t, n) = o.hit(&hit, 1e-3, 1e3).expect("должен попасть");
         assert!((t - 4.0).abs() < 1e-5);
+        assert!((n - V3::new(0.0, 0.0, 1.0)).len() < 1e-5, "нормаль сферы: {n:?}");
         let miss = Ray::new(V3::new(0.0, 2.0, 5.0), V3::new(0.0, 0.0, -1.0));
-        assert!(s.intersect(&miss, 1e-3, 1e3).is_none());
+        assert!(o.hit(&miss, 1e-3, 1e3).is_none());
+    }
+
+    #[test]
+    fn box_hit_axis_and_yaw() {
+        let b = Object::boxx(V3::new(0.0, 0.0, 0.0), V3::new(2.0, 1.0, 3.0), 0.0, Material::default());
+        // луч спереди по -z: вход в z=+3 → t=2 (из z=5)
+        let r = Ray::new(V3::new(0.5, 0.0, 5.0), V3::new(0.0, 0.0, -1.0));
+        let (t, n) = b.hit(&r, 1e-3, 1e3).expect("попадание в бокс");
+        assert!((t - 2.0).abs() < 1e-5, "t={t}");
+        assert!((n - V3::new(0.0, 0.0, 1.0)).len() < 1e-5, "n={n:?}");
+        // мимо по x (x=3 > hx=2)
+        let miss = Ray::new(V3::new(3.0, 0.0, 5.0), V3::new(0.0, 0.0, -1.0));
+        assert!(b.hit(&miss, 1e-3, 1e3).is_none());
+        // сверху по -y: вход в y=+1 из y=4 → t=3, нормаль +y
+        let top = Ray::new(V3::new(0.0, 4.0, 0.0), V3::new(0.0, -1.0, 0.0));
+        let (t2, n2) = b.hit(&top, 1e-3, 1e3).expect("сверху");
+        assert!((t2 - 3.0).abs() < 1e-5 && (n2 - V3::new(0.0, 1.0, 0.0)).len() < 1e-5);
+        // поворот на 90°: полуразмер (2,1,3) → мировой размах по z ±2, по x ±3
+        // луч сбоку по -x на z=2.5: без поворота попадает в грань x=+2 (t=8.0, нормаль +x)…
+        let side = Ray::new(V3::new(10.0, 0.0, 2.5), V3::new(-1.0, 0.0, 0.0));
+        let (t3a, n3a) = b.hit(&side, 1e-3, 1e3).expect("без поворота луч проходит (|z|<3)");
+        assert!((t3a - 8.0).abs() < 1e-5 && (n3a - V3::new(1.0, 0.0, 0.0)).len() < 1e-5, "t3a={t3a} n3a={n3a:?}");
+        // …после поворота 90° — мимо (|z|=2.5 > 2)
+        let yawed = Object::boxx(V3::new(0.0, 0.0, 0.0), V3::new(2.0, 1.0, 3.0), 90.0, Material::default());
+        assert!(yawed.hit(&side, 1e-3, 1e3).is_none(), "после 90° луч на z=2.5 должен идти мимо");
+        // на z=1.5 после поворота — попадает: мировая грань x=+3 (из локальной z=+3) → t=7.0, нормаль +x
+        let side2 = Ray::new(V3::new(10.0, 0.0, 1.5), V3::new(-1.0, 0.0, 0.0));
+        let (t3, n3) = yawed.hit(&side2, 1e-3, 1e3).expect("повёрнутый бокс ловит луч на z=1.5");
+        assert!((t3 - 7.0).abs() < 1e-4, "t3={t3}");
+        assert!((n3 - V3::new(1.0, 0.0, 0.0)).len() < 1e-5, "n3={n3:?}");
+        // луч изнутри: выход через грань
+        let inside = Ray::new(V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0));
+        let (t4, n4) = b.hit(&inside, 1e-3, 1e3).expect("выход изнутри");
+        assert!((t4 - 3.0).abs() < 1e-5 && (n4 - V3::new(0.0, 0.0, 1.0)).len() < 1e-5);
     }
 
     #[test]
     fn terrain_has_sea_below_and_peaks_above() {
-        let s = SceneParams {
-            terrain_n: 64,
-            ..Default::default()
-        }
-        .build();
+        let s = SceneParams { terrain_n: 64, ..Default::default() }.build();
         assert!(s.terrain.max_h > 60.0, "пики слишком низкие: {}", s.terrain.max_h);
         let sea = s.water_y.unwrap();
-        // угол поля — под водой (край острова)
         assert!(s.terrain.height_clamped(2.0, 2.0) < sea);
-        // центр — суша
         assert!(s.terrain.height_clamped(512.0, 512.0) > sea);
     }
 
@@ -201,32 +379,36 @@ mod tests {
         let o = V3::new(-0.7464, 0.2250, 0.6264);
         assert!((d - o).len() < 2e-3, "sun_dir={d:?} vs {o:?}");
         assert!(d.z > 0.4 && d.x < -0.5 && d.y > 0.15 && d.y < 0.45, "свет сзади-слева, низкий: {d:?}");
-        // азимут/высота реально меняют направление
-        let p2 = SceneParams {
-            sun_az_deg: 300.0,
-            sun_el_deg: 60.0,
-            ..Default::default()
-        };
+        let p2 = SceneParams { sun_az_deg: 300.0, sun_el_deg: 60.0, ..Default::default() };
         assert!((p2.sun_dir() - d).len() > 0.5);
         assert!(p2.sun_dir().y > 0.85);
     }
 
     #[test]
     fn water_toggle_and_sea_level_affect_scene() {
-        let dry = SceneParams {
-            water: false,
-            terrain_n: 32,
-            ..Default::default()
-        }
-        .build();
+        let dry = SceneParams { water: false, terrain_n: 32, ..Default::default() }.build();
         assert!(dry.water_y.is_none());
-        let hi = SceneParams {
-            sea_level: 30.0,
-            terrain_n: 32,
-            ..Default::default()
-        }
-        .build();
+        let hi = SceneParams { sea_level: 30.0, terrain_n: 32, ..Default::default() }.build();
         assert_eq!(hi.water_y, Some(30.0));
-        assert!((hi.boulders[0].c.y - 35.0).abs() < 1e-4);
+        assert!((hi.objects[0].c.y - 35.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scene_materials_layout_and_object_indices() {
+        let p = SceneParams { terrain_n: 16, ..Default::default() };
+        let rock = Material::rock();
+        let gold = Material { albedo: V3::new(1.0, 0.7, 0.2), reflect: 0.8, ..Material::default() };
+        let objs = vec![
+            Object::sphere(V3::new(100.0, 20.0, 100.0), 5.0, rock),
+            Object::boxx(V3::new(200.0, 20.0, 200.0), V3::new(4.0, 3.0, 2.0), 30.0, gold),
+        ];
+        let s = p.build_with_objects(objs);
+        assert_eq!(s.materials.len(), 4 + 2);
+        assert_eq!(s.materials[LAYER_GRASS], p.terrain_materials.grass);
+        assert_eq!(s.materials[LAYER_SNOW], p.terrain_materials.snow);
+        assert_eq!(s.objects[0].mat_idx, 4);
+        assert_eq!(s.objects[1].mat_idx, 5);
+        assert_eq!(s.materials[5], gold);
+        assert_eq!(s.materials[s.objects[1].mat_idx].reflect, 0.8);
     }
 }

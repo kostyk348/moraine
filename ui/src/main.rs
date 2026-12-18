@@ -24,11 +24,11 @@ use eframe::egui::{
     Painter, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
 use moraine::backend::{CpuBackend, RenderBackend};
-use moraine::camera::Camera;
 use moraine::math::V3;
 use moraine::render::{RenderConfig, Totals};
-use moraine::scene::SceneParams;
-use moraine::scene_doc::SceneDoc;
+use moraine::material::Material;
+use moraine::scene::{Object, SceneParams, Shape as ObjShape};
+use moraine::scene_doc::{CameraSpec, SceneDoc};
 use moraine_gpu::{probe, WgpuBackend};
 
 // ───────────────────────────── дизайн-токены ─────────────────────────────
@@ -118,7 +118,7 @@ enum JobKind {
 struct Job {
     id: u64,
     kind: JobKind,
-    params: SceneParams,
+    doc: SceneDoc,
     w: usize,
     h: usize,
     spp: u32,
@@ -168,23 +168,117 @@ const PRESETS: [Preset; 4] = [
     Preset { name: "STORM", key: "storm", az: 170.0, el: 18.0, cloud: 0.80, fog: 0.00080, ambient: 0.16, exposure: 0.95 },
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdTab {
+    Shape,
+    Mat,
+}
+
+struct MatPreset {
+    key: &'static str,
+    make: fn() -> Material,
+}
+
+fn mp_stone() -> Material {
+    Material {
+        albedo: V3::new(0.30, 0.28, 0.25),
+        noise_scale: 0.05,
+        noise_amt: 0.30,
+        bump: 0.60,
+        bump_scale: 0.08,
+        spec: 0.25,
+        gloss: 24.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+    }
+}
+fn mp_sand() -> Material {
+    Material {
+        albedo: V3::new(0.55, 0.45, 0.30),
+        noise_scale: 0.03,
+        noise_amt: 0.20,
+        bump: 0.35,
+        bump_scale: 0.10,
+        spec: 0.08,
+        gloss: 16.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+    }
+}
+fn mp_moss() -> Material {
+    Material {
+        albedo: V3::new(0.10, 0.22, 0.06),
+        noise_scale: 0.04,
+        noise_amt: 0.30,
+        bump: 0.40,
+        bump_scale: 0.09,
+        spec: 0.05,
+        gloss: 16.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+    }
+}
+fn mp_snow() -> Material {
+    Material {
+        albedo: V3::new(0.88, 0.90, 0.95),
+        noise_scale: 0.02,
+        noise_amt: 0.10,
+        bump: 0.20,
+        bump_scale: 0.05,
+        spec: 0.50,
+        gloss: 64.0,
+        reflect: 0.04,
+        emission: V3::new(0.0, 0.0, 0.0),
+    }
+}
+fn mp_gold() -> Material {
+    Material {
+        albedo: V3::new(0.95, 0.70, 0.25),
+        noise_scale: 0.01,
+        noise_amt: 0.05,
+        bump: 0.0,
+        bump_scale: 0.1,
+        spec: 0.80,
+        gloss: 96.0,
+        reflect: 0.55,
+        emission: V3::new(0.0, 0.0, 0.0),
+    }
+}
+fn mp_lava() -> Material {
+    Material {
+        albedo: V3::new(0.25, 0.05, 0.02),
+        noise_scale: 0.06,
+        noise_amt: 0.40,
+        bump: 0.50,
+        bump_scale: 0.12,
+        spec: 0.10,
+        gloss: 16.0,
+        reflect: 0.0,
+        emission: V3::new(1.4, 0.25, 0.04),
+    }
+}
+
+const MAT_PRESETS: [MatPreset; 6] = [
+    MatPreset { key: "stone", make: mp_stone },
+    MatPreset { key: "sand", make: mp_sand },
+    MatPreset { key: "moss", make: mp_moss },
+    MatPreset { key: "snow", make: mp_snow },
+    MatPreset { key: "gold", make: mp_gold },
+    MatPreset { key: "lava", make: mp_lava },
+];
+
 fn worker(ctx: egui::Context, rx: Receiver<Job>, tx: Sender<Done>) {
     for job in rx {
-        let scene = job.params.build();
-        let cam = Camera {
-            pos: V3::new(512.0, 84.0, 1120.0),
-            target: V3::new(505.0, 30.0, 400.0),
-            fov_y_deg: 50.0,
-            aspect: job.w as f32 / job.h as f32,
-        };
+        let (scene, cam) = job.doc.build(job.w as f32 / job.h as f32);
+        let pr = &job.doc.params;
         let cfg = RenderConfig {
             w: job.w,
             h: job.h,
             spp: job.spp,
-            seed: job.params.seed,
+            seed: pr.seed,
             threads: job.threads,
-            fog: job.params.fog,
-            exposure: job.params.exposure,
+            fog: pr.fog,
+            exposure: pr.exposure,
         };
         let t1 = Instant::now();
         let res = if job.backend == 1 {
@@ -215,7 +309,7 @@ fn worker(ctx: egui::Context, rx: Receiver<Job>, tx: Sender<Done>) {
                     let _ = std::fs::create_dir_all("out");
                     let path = format!(
                         "out/study-{:02}-{}x{}spp{}.png",
-                        job.params.seed, job.w, job.h, job.spp
+                        job.doc.params.seed, job.w, job.h, job.spp
                     );
                     match moraine::image::write_png(&path, job.w, job.h, &done.rgb) {
                         Ok(()) => done.saved = Some(path),
@@ -233,7 +327,7 @@ fn worker(ctx: egui::Context, rx: Receiver<Job>, tx: Sender<Done>) {
 // ───────────────────────────── приложение ─────────────────────────────
 
 struct MoraineApp {
-    params: SceneParams,
+    doc: SceneDoc,
     fonts: Fonts,
     tx: Sender<Job>,
     rx: Receiver<Done>,
@@ -248,6 +342,9 @@ struct MoraineApp {
     presets_active: Option<&'static str>,
     backend: u8,
     lang: Lang,
+    tab: EdTab,
+    sel_obj: usize,
+    obj_page: usize,
 }
 
 impl MoraineApp {
@@ -268,15 +365,13 @@ impl MoraineApp {
             .name("moraine-render".into())
             .spawn(move || worker(ctx, rx_job, tx_done))
             .expect("не удалось стартовать поток рендера");
-        // Стартовая сцена: scenes/start.moraine.json (если лежит рядом) — WP2
-        let mut params = SceneParams::default();
-        if let Ok(txt) = std::fs::read_to_string("scenes/start.moraine.json") {
-            if let Ok(doc) = SceneDoc::from_json(&txt) {
-                params = doc.params;
-            }
-        }
+        // Стартовая сцена: scenes/start.moraine.json (если лежит рядом) — форматы v1/v2
+        let doc = std::fs::read_to_string("scenes/start.moraine.json")
+            .ok()
+            .and_then(|txt| SceneDoc::from_json(&txt).ok())
+            .unwrap_or_else(|| SceneDoc::from_params(&SceneParams::default()));
         MoraineApp {
-            params,
+            doc,
             fonts,
             tx,
             rx,
@@ -291,6 +386,9 @@ impl MoraineApp {
             presets_active: None,
             backend,
             lang,
+            tab: EdTab::Shape,
+            sel_obj: 0,
+            obj_page: 0,
         }
     }
 
@@ -302,7 +400,7 @@ impl MoraineApp {
         let job = Job {
             id: self.seq,
             kind,
-            params: self.params.clone(),
+            doc: self.doc.clone(),
             w,
             h,
             spp,
@@ -357,7 +455,7 @@ impl MoraineApp {
             return;
         };
         let _ = std::fs::create_dir_all("out");
-        let path = format!("out/shot-seed{:02}-{w}x{h}.png", self.params.seed);
+        let path = format!("out/shot-seed{:02}-{w}x{h}.png", self.doc.params.seed);
         match moraine::image::write_png(&path, w, h, &rgb) {
             Ok(()) => self.toast = Some((format!("→ {path}"), Instant::now())),
             Err(e) => self.toast = Some((format!("(!) png: {e}"), Instant::now())),
@@ -365,12 +463,12 @@ impl MoraineApp {
     }
 
     fn apply_preset(&mut self, pr: Preset) {
-        self.params.sun_az_deg = pr.az;
-        self.params.sun_el_deg = pr.el;
-        self.params.cloud_cover = pr.cloud;
-        self.params.fog = pr.fog;
-        self.params.ambient = pr.ambient;
-        self.params.exposure = pr.exposure;
+        self.doc.params.sun_az_deg = pr.az;
+        self.doc.params.sun_el_deg = pr.el;
+        self.doc.params.cloud_cover = pr.cloud;
+        self.doc.params.fog = pr.fog;
+        self.doc.params.ambient = pr.ambient;
+        self.doc.params.exposure = pr.exposure;
         self.presets_active = Some(pr.name);
         self.auto_full = false;
         self.dirty_since = Some(Instant::now());
@@ -397,7 +495,7 @@ impl MoraineApp {
         p.text(
             pos2(header.right(), header.top() - 8.0),
             Align2::RIGHT_TOP,
-            format!("{} {:02}", tr(self.lang, "study"), self.params.seed),
+            format!("{} {:02}", tr(self.lang, "study"), self.doc.params.seed),
             FontId::new(34.0, f.display.clone()),
             EMBER,
         );
@@ -407,7 +505,7 @@ impl MoraineApp {
             format!(
                 "{} {}² · HALF-FLOAT · {}",
                 tr(self.lang, "grid"),
-                self.params.terrain_n,
+                self.doc.params.terrain_n,
                 if self.backend == 1 { "GPU" } else { "CPU" }
             ),
             FontId::new(10.0, f.mono.clone()),
@@ -423,80 +521,80 @@ impl MoraineApp {
 
         y += section(p, &f, x, y, w, "01", tr(self.lang, "s01"));
 
-        let mut v = self.params.sun_az_deg;
+        let mut v = self.doc.params.sun_az_deg;
         if slider(ui, p, &f, x, y, w, "az", tr(self.lang, "az"), &mut v, 0.0, 360.0, 140.0, |v| {
             format!("{v:.0}°")
         }) {
-            self.params.sun_az_deg = v;
+            self.doc.params.sun_az_deg = v;
             changed = true;
         }
-        y += 44.0;
+        y += 36.0;
 
-        let mut v = self.params.sun_el_deg;
+        let mut v = self.doc.params.sun_el_deg;
         if slider(ui, p, &f, x, y, w, "el", tr(self.lang, "el"), &mut v, 3.0, 80.0, 13.0, |v| {
             format!("{v:.1}°")
         }) {
-            self.params.sun_el_deg = v;
+            self.doc.params.sun_el_deg = v;
             changed = true;
         }
-        y += 52.0;
+        y += 42.0;
 
         y += section(p, &f, x, y, w, "02", tr(self.lang, "s02"));
 
-        let mut v = self.params.cloud_cover;
+        let mut v = self.doc.params.cloud_cover;
         if slider(ui, p, &f, x, y, w, "cloud", tr(self.lang, "cloud"), &mut v, 0.0, 1.0, 0.38, |v| {
             format!("{v:.2}")
         }) {
-            self.params.cloud_cover = v;
+            self.doc.params.cloud_cover = v;
             changed = true;
         }
-        y += 44.0;
+        y += 36.0;
 
-        let mut v = self.params.fog * 1000.0;
+        let mut v = self.doc.params.fog * 1000.0;
         if slider(ui, p, &f, x, y, w, "fog", tr(self.lang, "fog"), &mut v, 0.0, 1.2, 0.25, |v| {
             format!("{v:.2}")
         }) {
-            self.params.fog = v / 1000.0;
+            self.doc.params.fog = v / 1000.0;
             changed = true;
         }
-        y += 44.0;
+        y += 36.0;
 
-        let mut v = self.params.ambient;
+        let mut v = self.doc.params.ambient;
         if slider(ui, p, &f, x, y, w, "amb", tr(self.lang, "amb"), &mut v, 0.05, 0.55, 0.18, |v| {
             format!("{v:.2}")
         }) {
-            self.params.ambient = v;
+            self.doc.params.ambient = v;
             changed = true;
         }
-        y += 44.0;
+        y += 36.0;
 
-        let mut v = self.params.exposure;
+        let mut v = self.doc.params.exposure;
         if slider(ui, p, &f, x, y, w, "exp", tr(self.lang, "exp"), &mut v, 0.6, 1.6, 1.0, |v| {
             format!("{v:.2}")
         }) {
-            self.params.exposure = v;
+            self.doc.params.exposure = v;
             changed = true;
         }
-        y += 52.0;
+        y += 42.0;
 
         y += section(p, &f, x, y, w, "03", tr(self.lang, "s03"));
 
-        let mut v = self.params.sea_level;
+        let mut v = self.doc.params.sea_level;
         if slider(ui, p, &f, x, y, w, "sea", tr(self.lang, "sea"), &mut v, 0.0, 40.0, 14.0, |v| {
             format!("{v:.1}")
         }) {
-            self.params.sea_level = v;
+            self.doc.params.sea_level = v;
             changed = true;
         }
-        y += 44.0;
+        y += 36.0;
 
-        let mut v = self.params.seed as f32;
+        let mut v = self.doc.params.seed as f32;
         if slider(ui, p, &f, x, y, w, "seed", tr(self.lang, "seed"), &mut v, 1.0, 60.0, 7.0, |v| {
             format!("{:02}", v.round() as u32)
         }) {
             let s = (v.round() as u32).clamp(1, 60);
-            if s != self.params.seed {
-                self.params.seed = s;
+            if s != self.doc.params.seed {
+                self.doc.params.seed = s;
                 changed = true;
             }
         }
@@ -524,9 +622,9 @@ impl MoraineApp {
             if shov { CYAN } else { MUTED },
         );
         if sresp.clicked() {
-            let doc = SceneDoc::from_params(&self.params);
+            let doc = self.doc.clone();
             let _ = std::fs::create_dir_all("scenes");
-            let path = format!("scenes/study-{:02}.moraine.json", self.params.seed);
+            let path = format!("scenes/study-{:02}.moraine.json", self.doc.params.seed);
             match std::fs::write(&path, doc.to_json()) {
                 Ok(()) => self.toast = Some((format!("→ {path}"), Instant::now())),
                 Err(e) => self.toast = Some((format!("(!) scene: {e}"), Instant::now())),
@@ -540,7 +638,7 @@ impl MoraineApp {
         }
     }
 
-    fn paint_stage(&self, ui: &Ui, p: &Painter, stage: Rect) {
+    fn paint_stage(&mut self, ui: &Ui, ctx: &egui::Context, p: &Painter, stage: Rect) {
         let f = &self.fonts;
         let cr = egui::CornerRadius::same(2);
         p.rect_filled(stage, cr, PANEL);
@@ -641,9 +739,9 @@ impl MoraineApp {
             format!(
                 "{} {:02} — fBm + RIDGED · {} {:.1}",
                 tr(self.lang, "study"),
-                self.params.seed,
+                self.doc.params.seed,
                 tr(self.lang, "sea"),
-                self.params.sea_level
+                self.doc.params.sea_level
             ),
             FontId::new(10.0, f.mono.clone()),
             MUTED,
@@ -670,7 +768,323 @@ impl MoraineApp {
             FontId::new(10.0, f.mono.clone()),
             MUTED,
         );
-        let _ = ui;
+
+        // Камера-орбита вокруг target (drag), зум колесом, двойной клик — сброс STUDY 07
+        let resp = ui.interact(img, ui.make_persistent_id("mo-orbit"), Sense::click_and_drag());
+        let mut cam_changed = false;
+        if resp.double_clicked() {
+            self.doc.camera = CameraSpec::study07();
+            cam_changed = true;
+        } else if resp.dragged() {
+            let d = resp.drag_delta();
+            let cam = &self.doc.camera;
+            let t = V3::new(cam.target[0], cam.target[1], cam.target[2]);
+            let p0 = V3::new(cam.pos[0], cam.pos[1], cam.pos[2]);
+            let off = p0 - t;
+            let dist = off.len().max(1e-3);
+            let el = (off.y / dist).clamp(-1.0, 1.0).asin();
+            let az = off.z.atan2(off.x);
+            let az2 = az + d.x * 0.006;
+            let el2 = (el + d.y * 0.006).clamp(0.03, 1.45);
+            let np = t + V3::new(el2.cos() * az2.cos(), el2.sin(), el2.cos() * az2.sin()) * dist;
+            self.doc.camera.pos = [np.x, np.y, np.z];
+            cam_changed = true;
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let cam = &self.doc.camera;
+                let t = V3::new(cam.target[0], cam.target[1], cam.target[2]);
+                let p0 = V3::new(cam.pos[0], cam.pos[1], cam.pos[2]);
+                let off = p0 - t;
+                let dist = (off.len() * (-scroll * 0.002).exp()).clamp(60.0, 2600.0);
+                let np = t + off.norm() * dist;
+                self.doc.camera.pos = [np.x, np.y, np.z];
+                cam_changed = true;
+            }
+        }
+        if resp.dragged() {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        if cam_changed {
+            self.presets_active = None;
+            self.auto_full = false;
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn paint_editor(&mut self, ui: &Ui, p: &Painter, rect: Rect) {
+        let f = self.fonts.clone();
+        let (x, w) = (rect.left(), rect.width());
+        let mut y = rect.top() + 4.0;
+        let mut changed = false;
+
+        y += section(p, &f, x, y, w, "04", tr(self.lang, "objects"));
+        let n = self.doc.objects.len();
+        let per_page = 5usize;
+        let pages = ((n + per_page - 1) / per_page).max(1);
+        if self.obj_page >= pages {
+            self.obj_page = pages - 1;
+        }
+        if n > 0 && self.sel_obj >= n {
+            self.sel_obj = n - 1;
+        }
+        let page = self.obj_page;
+        for r in 0..per_page {
+            let idx = page * per_page + r;
+            if idx >= n {
+                break;
+            }
+            let row = Rect::from_min_size(pos2(x, y + r as f32 * 18.0), vec2(w, 17.0));
+            let resp = ui.interact(row, ui.make_persistent_id(("mo-objrow", idx)), Sense::click());
+            let sel = idx == self.sel_obj;
+            let hov = resp.hovered();
+            if sel {
+                p.rect_filled(row, egui::CornerRadius::same(2), Color32::from_rgb(0x0F, 0x23, 0x27));
+            } else if hov {
+                p.rect_filled(row, egui::CornerRadius::same(2), PANEL2);
+            }
+            let o = &self.doc.objects[idx];
+            let (kind, dims) = match o.shape {
+                ObjShape::Sphere { r } => (tr(self.lang, "kindsphere"), format!("r {r:.1}")),
+                ObjShape::Box { half } => (
+                    tr(self.lang, "kindbox"),
+                    format!("{:.0}×{:.0}×{:.0} · {:.0}°", half.x, half.y, half.z, o.yaw_deg),
+                ),
+            };
+            p.text(
+                pos2(row.left() + 6.0, row.top() + 2.0),
+                Align2::LEFT_TOP,
+                format!("{:02}", idx + 1),
+                FontId::new(9.5, f.mono.clone()),
+                EMBER,
+            );
+            p.text(
+                pos2(row.left() + 28.0, row.top() + 2.0),
+                Align2::LEFT_TOP,
+                kind,
+                FontId::new(9.5, f.mono.clone()),
+                if sel { CYAN } else { INK },
+            );
+            p.text(
+                pos2(row.right() - 6.0, row.top() + 2.0),
+                Align2::RIGHT_TOP,
+                dims,
+                FontId::new(9.0, f.mono.clone()),
+                MUTED,
+            );
+            if hov {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.sel_obj = idx;
+            }
+        }
+        y += per_page as f32 * 18.0;
+        let pr_l = Rect::from_min_size(pos2(x, y), vec2(22.0, 16.0));
+        let pr_r = Rect::from_min_size(pos2(x + w - 22.0, y), vec2(22.0, 16.0));
+        if chip(ui, p, &f, pr_l, "objprev", "‹", false) && page > 0 {
+            self.obj_page = page - 1;
+        }
+        if chip(ui, p, &f, pr_r, "objnext", "›", false) && page + 1 < pages {
+            self.obj_page = page + 1;
+        }
+        p.text(
+            pos2(x + w * 0.5, y + 2.0),
+            Align2::CENTER_TOP,
+            format!("{} / {}", page + 1, pages),
+            FontId::new(9.0, f.mono.clone()),
+            DIM,
+        );
+        y += 22.0;
+
+        let bw = (w - 8.0) / 3.0;
+        let b1 = Rect::from_min_size(pos2(x, y), vec2(bw, 22.0));
+        let b2 = Rect::from_min_size(pos2(x + bw + 4.0, y), vec2(bw, 22.0));
+        let b3 = Rect::from_min_size(pos2(x + 2.0 * (bw + 4.0), y), vec2(bw, 22.0));
+        if chip(ui, p, &f, b1, "addsph", tr(self.lang, "addsphere"), false) && n < 64 {
+            let sea = self.doc.params.sea_level;
+            let k = n as f32;
+            let c = V3::new(450.0 + (k * 23.0) % 150.0, sea + 7.0, 905.0 - (k * 11.0) % 40.0);
+            self.doc.objects.push(Object::sphere(
+                c,
+                9.0,
+                Material::boulder().with_albedo(V3::new(0.30, 0.28, 0.25)),
+            ));
+            self.sel_obj = self.doc.objects.len() - 1;
+            self.obj_page = self.sel_obj / per_page;
+            changed = true;
+        }
+        if chip(ui, p, &f, b2, "addbox", tr(self.lang, "addbox"), false) && n < 64 {
+            let sea = self.doc.params.sea_level;
+            let k = n as f32;
+            let c = V3::new(470.0 + (k * 17.0) % 120.0, sea + 7.0, 915.0 - (k * 9.0) % 30.0);
+            self.doc.objects.push(Object::boxx(
+                c,
+                V3::new(9.0, 6.0, 7.0),
+                15.0,
+                Material::rock().with_albedo(V3::new(0.32, 0.30, 0.27)),
+            ));
+            self.sel_obj = self.doc.objects.len() - 1;
+            self.obj_page = self.sel_obj / per_page;
+            changed = true;
+        }
+        if chip(ui, p, &f, b3, "delobj", tr(self.lang, "delobj"), false) && n > 0 {
+            self.doc.objects.remove(self.sel_obj.min(n - 1));
+            let m = self.doc.objects.len();
+            self.sel_obj = if m == 0 { 0 } else { self.sel_obj.min(m - 1) };
+            changed = true;
+        }
+        y += 28.0;
+
+        let tw = (w - 4.0) / 2.0;
+        let t1 = Rect::from_min_size(pos2(x, y), vec2(tw, 20.0));
+        let t2 = Rect::from_min_size(pos2(x + tw + 4.0, y), vec2(tw, 20.0));
+        if seg(ui, p, &f, t1, tr(self.lang, "tabshape"), self.tab == EdTab::Shape) {
+            self.tab = EdTab::Shape;
+        }
+        if seg(ui, p, &f, t2, tr(self.lang, "tabmat"), self.tab == EdTab::Mat) {
+            self.tab = EdTab::Mat;
+        }
+        y += 26.0;
+
+        if let Some(obj) = self.doc.objects.get_mut(self.sel_obj) {
+            match self.tab {
+                EdTab::Shape => {
+                    let mut v = obj.c.x;
+                    if slider(ui, p, &f, x, y, w, "objx", tr(self.lang, "objx"), &mut v, 0.0, 1024.0, 512.0, |v| format!("{v:.0}")) {
+                        obj.c.x = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = obj.c.z;
+                    if slider(ui, p, &f, x, y, w, "objz", tr(self.lang, "objz"), &mut v, 0.0, 1024.0, 900.0, |v| format!("{v:.0}")) {
+                        obj.c.z = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = obj.c.y;
+                    if slider(ui, p, &f, x, y, w, "objy", tr(self.lang, "objy"), &mut v, 0.0, 220.0, 20.0, |v| format!("{v:.1}")) {
+                        obj.c.y = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    match &mut obj.shape {
+                        ObjShape::Sphere { r } => {
+                            let mut v = *r;
+                            if slider(ui, p, &f, x, y, w, "objr", tr(self.lang, "objr"), &mut v, 0.5, 40.0, 9.0, |v| format!("{v:.1}")) {
+                                *r = v;
+                                changed = true;
+                            }
+                        }
+                        ObjShape::Box { half } => {
+                            let mut v = half.x;
+                            if slider(ui, p, &f, x, y, w, "objsx", tr(self.lang, "objsx"), &mut v, 0.5, 60.0, 9.0, |v| format!("{v:.1}")) {
+                                half.x = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                            let mut v = half.y;
+                            if slider(ui, p, &f, x, y, w, "objsy", tr(self.lang, "objsy"), &mut v, 0.5, 60.0, 6.0, |v| format!("{v:.1}")) {
+                                half.y = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                            let mut v = half.z;
+                            if slider(ui, p, &f, x, y, w, "objsz", tr(self.lang, "objsz"), &mut v, 0.5, 60.0, 7.0, |v| format!("{v:.1}")) {
+                                half.z = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                            let mut v = obj.yaw_deg;
+                            if slider(ui, p, &f, x, y, w, "objyaw", tr(self.lang, "objyaw"), &mut v, -180.0, 180.0, 0.0, |v| format!("{v:.0}°")) {
+                                obj.yaw_deg = v;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                EdTab::Mat => {
+                    let cw = (w - 3.0 * 5.0) / 6.0;
+                    let mut clicked: Option<usize> = None;
+                    for (i, pr) in MAT_PRESETS.iter().enumerate() {
+                        let rr = Rect::from_min_size(pos2(x + i as f32 * (cw + 3.0), y), vec2(cw, 18.0));
+                        if chip(ui, p, &f, rr, pr.key, tr(self.lang, pr.key), false) {
+                            clicked = Some(i);
+                        }
+                    }
+                    if let Some(i) = clicked {
+                        obj.material = (MAT_PRESETS[i].make)();
+                        changed = true;
+                    }
+                    y += 24.0;
+                    let m = &mut obj.material;
+                    let mut v = m.albedo.x;
+                    if slider(ui, p, &f, x, y, w, "malbr", tr(self.lang, "malbr"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                        m.albedo.x = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.albedo.y;
+                    if slider(ui, p, &f, x, y, w, "malbg", tr(self.lang, "malbg"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                        m.albedo.y = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.albedo.z;
+                    if slider(ui, p, &f, x, y, w, "malbb", tr(self.lang, "malbb"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                        m.albedo.z = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.noise_amt;
+                    if slider(ui, p, &f, x, y, w, "mnoise", tr(self.lang, "mnoise"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
+                        m.noise_amt = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.bump;
+                    if slider(ui, p, &f, x, y, w, "mbump", tr(self.lang, "mbump"), &mut v, 0.0, 1.5, 0.60, |v| format!("{v:.2}")) {
+                        m.bump = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.spec;
+                    if slider(ui, p, &f, x, y, w, "mspec", tr(self.lang, "mspec"), &mut v, 0.0, 1.5, 0.25, |v| format!("{v:.2}")) {
+                        m.spec = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.gloss;
+                    if slider(ui, p, &f, x, y, w, "mgloss", tr(self.lang, "mgloss"), &mut v, 1.0, 256.0, 24.0, |v| format!("{v:.0}")) {
+                        m.gloss = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.reflect;
+                    if slider(ui, p, &f, x, y, w, "mrefl", tr(self.lang, "mrefl"), &mut v, 0.0, 1.0, 0.0, |v| format!("{v:.2}")) {
+                        m.reflect = v;
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            p.text(
+                pos2(x, y + 4.0),
+                Align2::LEFT_TOP,
+                tr(self.lang, "noobj"),
+                FontId::new(9.5, f.mono.clone()),
+                DIM,
+            );
+        }
+
+        if changed {
+            self.presets_active = None;
+            self.auto_full = false;
+            self.dirty_since = Some(Instant::now());
+        }
     }
 
     fn paint_footer(&mut self, ui: &Ui, ctx: &egui::Context, p: &Painter, footer: Rect) {
@@ -809,19 +1223,25 @@ impl eframe::App for MoraineApp {
             pos2(rect.left() + MARGIN + rail_w, main_bot),
         );
         let strip_w = 26.0;
+        let edit_w = 306.0;
+        let edit = Rect::from_min_max(
+            pos2(rect.right() - MARGIN - strip_w - edit_w, main_top),
+            pos2(rect.right() - MARGIN - strip_w, main_bot),
+        );
         let stage = Rect::from_min_max(
             pos2(rail.right() + 22.0, main_top),
-            pos2(rect.right() - MARGIN - strip_w, main_bot),
+            pos2(edit.left() - 22.0, main_bot),
         );
 
         self.paint_rail(ui, &p, rail);
-        self.paint_stage(ui, &p, stage);
+        self.paint_stage(ui, &ctx, &p, stage);
+        self.paint_editor(ui, &p, edit);
         self.paint_footer(ui, &ctx, &p, footer);
 
         // вертикальная подпись у правого края (повёрнута на 90°)
         let cap = format!(
             "MORAINE ATELIER · STUDY {:02} · fBm + RIDGED · CLEAN-ROOM · AGPL-3.0",
-            self.params.seed
+            self.doc.params.seed
         );
         let galley = p.layout_no_wrap(cap, FontId::new(9.0, self.fonts.mono.clone()), DIM);
         let len = galley.size().x;
@@ -889,7 +1309,7 @@ fn slider(
     default: f32,
     fmt: impl Fn(f32) -> String,
 ) -> bool {
-    let row = Rect::from_min_size(pos2(x, y), vec2(w, 38.0));
+    let row = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
     let resp = ui.interact(row, ui.make_persistent_id(("mo-slider", id)), Sense::click_and_drag());
     let mut changed = false;
 
@@ -910,7 +1330,7 @@ fn slider(
     }
     let v = value.clamp(min, max);
     let t = (v - min) / (max - min);
-    let ty = y + 27.0;
+    let ty = y + 22.0;
     let thumb_x = tx0 + t * (tx1 - tx0);
     let active = resp.dragged() || resp.is_pointer_button_down_on();
     let hovered = resp.hovered() || active;
@@ -935,7 +1355,7 @@ fn slider(
 
     for i in 0..=4 {
         let tx = tx0 + (tx1 - tx0) * (i as f32 / 4.0);
-        let hh = if i % 2 == 0 { 4.0 } else { 2.5 };
+        let hh = if i % 2 == 0 { 3.0 } else { 1.5 };
         p.line_segment([pos2(tx, ty - hh), pos2(tx, ty + hh)], Stroke::new(1.0, HAIR));
     }
     p.line_segment(
@@ -947,15 +1367,15 @@ fn slider(
         Stroke::new(2.0, if active { EMBER } else { CYAN }),
     );
     p.line_segment(
-        [pos2(thumb_x, ty - 6.0), pos2(thumb_x, ty + 6.0)],
+        [pos2(thumb_x, ty - 4.5), pos2(thumb_x, ty + 4.5)],
         Stroke::new(1.0, if active { EMBER } else { INK }),
     );
     let r = if active {
-        6.0
-    } else if hovered {
-        5.5
-    } else {
         4.5
+    } else if hovered {
+        4.0
+    } else {
+        3.5
     };
     let pts = vec![
         pos2(thumb_x, ty - r),
@@ -1107,7 +1527,38 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "noon" => if ru { "ПОЛДЕНЬ" } else { "NOON" },
         "dusk" => if ru { "ЗАКАТ" } else { "DUSK" },
         "storm" => if ru { "ШТОРМ" } else { "STORM" },
-        "savescene" => if ru { "СОХРАНИТЬ СЦЕНУ → scenes/study-NN.moraine.json" } else { "SAVE SCENE → scenes/study-NN.moraine.json" },
+        "savescene" => if ru { "СОХРАНИТЬ СЦЕНУ → scenes/*.moraine.json" } else { "SAVE SCENE → scenes/*.moraine.json" },
+        "objects" => if ru { "ОБЪЕКТЫ" } else { "OBJECTS" },
+        "tabshape" => if ru { "ФОРМА" } else { "SHAPE" },
+        "tabmat" => if ru { "МАТЕРИАЛ" } else { "MATERIAL" },
+        "addsphere" => if ru { "+ СФЕРА" } else { "+ SPHERE" },
+        "addbox" => if ru { "+ БОКС" } else { "+ BOX" },
+        "delobj" => if ru { "× УДАЛИТЬ" } else { "× DELETE" },
+        "kindsphere" => if ru { "СФЕРА" } else { "SPHERE" },
+        "kindbox" => if ru { "БОКС" } else { "BOX" },
+        "noobj" => if ru { "НЕТ ОБЪЕКТОВ — ДОБАВЬТЕ СПРАВА" } else { "NO OBJECTS — ADD ONE ABOVE" },
+        "objx" => "X",
+        "objz" => "Z",
+        "objy" => if ru { "ВЫСОТА Y" } else { "HEIGHT Y" },
+        "objr" => if ru { "РАДИУС" } else { "RADIUS" },
+        "objsx" => "SX",
+        "objsy" => "SY",
+        "objsz" => "SZ",
+        "objyaw" => if ru { "ПОВОРОТ Y" } else { "YAW Y" },
+        "malbr" => if ru { "АЛЬБЕДО R" } else { "ALBEDO R" },
+        "malbg" => if ru { "АЛЬБЕДО G" } else { "ALBEDO G" },
+        "malbb" => if ru { "АЛЬБЕДО B" } else { "ALBEDO B" },
+        "mnoise" => if ru { "ШУМ АЛЬБЕДО" } else { "NOISE" },
+        "mbump" => "BUMP",
+        "mspec" => if ru { "БЛИК" } else { "SPECULAR" },
+        "mgloss" => if ru { "ГЛЯНЕЦ" } else { "GLOSS" },
+        "mrefl" => if ru { "ОТРАЖЕНИЕ" } else { "REFLECT" },
+        "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
+        "sand" => if ru { "ПЕСОК" } else { "SAND" },
+        "moss" => if ru { "МОХ" } else { "MOSS" },
+        "snow" => if ru { "СНЕГ" } else { "SNOW" },
+        "gold" => if ru { "ЗОЛОТО" } else { "GOLD" },
+        "lava" => if ru { "ЛАВА" } else { "LAVA" },
         _ => key,
     }
 }
@@ -1133,8 +1584,8 @@ fn main() -> eframe::Result {
     let start_lang = if argv.iter().any(|a| a == "--ru") { Lang::Ru } else { Lang::En };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 800.0])
-            .with_min_inner_size([1080.0, 680.0])
+            .with_inner_size([1420.0, 748.0])
+            .with_min_inner_size([1180.0, 700.0])
             .with_title("MORAINE ATELIER — STUDY 07"),
         ..Default::default()
     };

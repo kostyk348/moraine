@@ -4,7 +4,7 @@
 
 ![Moraine Atelier — GPU](docs/ui-gpu.png)
 
-## Что это (v0.4.1)
+## Что это (v0.5.0)
 
 - **`moraine`** — ядро (Rust, **0 зависимостей**): процедурный рельеф (fBm + ridged, точное пересечение луча
   с билинейной поверхностью, 2-уровневый DDA, f32), небо с облаками, вода (Fresnel + отражение), тени, туман,
@@ -17,12 +17,17 @@
     схема с путями ошибок; CLI `--scene/--save-scene`.
   - **DTE-ядро** (WP3): граф скалярных полей — Noise (fBm/ridged), Ramp, Blend (7 режимов), Warp, Const;
     ацикличность; **16-битная карта высот** с регенерацией в любом разрешении; CLI `--dte-terrain`.
+  - **Материалы и объекты (WP4, сцена v2)**: `Material{albedo, шум, bump, spec, gloss, reflect, emission}`
+    на 4 слоях рельефа (трава/песок/скала/снег + пороги) и на каждом объекте; **сферы и боксы с поворотом Y**;
+    bump→нормаль (fBm-градиент), блики Блинна-Фонга, отражения до глубины 2, самосвет; JSON **v2** (v1 читается).
 - **`moraine-gpu`** — GPU-бэкенд (WP1): wgpu 30 compute + WGSL-порт рендера; приёмка против CPU-эталона:
   mean **0.004/255**, **99.977 %** пикселей ≤2/255 (640×360×8), ускорение **29.5×**. CLI `--mode compare|gpu|cpu|kinds`.
-- **`moraine-ui`** — GUI на egui/eframe 0.37, тема «Moraine Atelier»: **CPU/GPU** (960×540×8: CPU 6.17–8.49 с, GPU 0.36 с),
-  **EN↔RU**, слайдеры,
-  пресеты DAWN/NOON/DUSK/STORM, живое превью, RENDER, SAVE PNG, **SAVE SCENE** (пишет `scenes/study-NN.moraine.json`);
-  стартует из `scenes/start.moraine.json`, если файл рядом.
+- **`moraine-ui`** — **редактор** на egui/eframe 0.37, тема «Moraine Atelier»: **CPU/GPU**, **EN↔RU**;
+  левая рейка — солнце/воздух/земля + 4 пресета погоды; **правая панель «04 ОБЪЕКТЫ»** — список объектов,
+  `+ СФЕРА`/`+ БОКС`/`× УДАЛИТЬ`, вкладки **ФОРМА** (X/Z/Y, радиус|SX/SY/SZ, поворот Y) и **МАТЕРИАЛ**
+  (6 пресетов: КАМЕНЬ/ПЕСОК/МОХ/СНЕГ/ЗОЛОТО/ЛАВА; АЛЬБЕДО R/G/B, ШУМ, BUMP, БЛИК, ГЛЯНЕЦ, ОТРАЖЕНИЕ);
+  **орбита камеры** мышью (drag вокруг target, колесо — зум, двойной клик — сброс); RENDER, SAVE PNG, SAVE SCENE (v2);
+  стартует из `scenes/start.moraine.json`.
 
 | | |
 |---|---|
@@ -51,13 +56,19 @@ cargo build --release -p moraine-ui        # GUI (eframe 0.37; первый би
 
 ```json
 {
-  "version": 1, "name": "study-07",
+  "version": 2, "name": "study-07",
   "camera": {"pos": [512, 84, 1120], "target": [505, 30, 400], "fov_y_deg": 50},
-  "sky": {"sun_az_deg": 128.2, "sun_el_deg": 24.2, "cloud_cover": 0.34, "fog": 0.0003, "ambient": 0.22, "exposure": 1},
-  "terrain": {"seed": 7, "n": 192, "sea_level": 14, "water": true},
-  "boulders": [{"c": [548, 22, 962], "r": 18, "albedo": [0.42, 0.39, 0.35]}]
+  "sky": {"sun_az_deg": 140, "sun_el_deg": 13, "cloud_cover": 0.38, "fog": 0.00025, "ambient": 0.18, "exposure": 1},
+  "terrain": {"seed": 7, "n": 192, "sea_level": 14, "water": true,
+    "materials": {"snow_line": [0.68, 0.86], "rock_slope": [0.22, 0.5], "rock_rel": [0.45, 0.8],
+      "grass": {"albedo": [0.09, 0.2, 0.05], "noise_scale": 0.013, "noise_amt": 0.28, "bump": 0.35, "bump_scale": 0.09, "spec": 0, "gloss": 24, "reflect": 0, "emission": [0, 0, 0]}}},
+  "objects": [
+    {"kind": "sphere", "center": [408, 19, 896], "r": 10, "material": {"albedo": [0.12, 0.11, 0.1], "...": "..."}},
+    {"kind": "box", "center": [480, 20, 900], "size": [12, 9, 8], "yaw_deg": 25, "material": {"albedo": [0.35, 0.33, 0.3], "reflect": 0.55}}
+  ]
 }
 ```
+v1 (`boulders: [{c, r, albedo}]`) по-прежнему читается; запись всегда v2.
 
 Порядок CLI: `--scene` загружает документ → явные флаги (`--seed --terrain --fog --exposure --dry --dte-terrain`)
 накладываются сверху → `--save-scene` пишет итог. Ошибки сцены — код возврата 2 с путём до поля.
@@ -77,16 +88,16 @@ cargo build --release -p moraine-ui        # GUI (eframe 0.37; первый би
 
 DTE-регенерация: 64² vs 256² — 65×65 общих вершин **равны точно** (q = u16, h = h_min + q/65535·(h_max−h_min)).
 
-## Паритет с Bryce: 7 ✅ / 10 🟡 / 13 ⬜ из 30 (затронуто 57 %, сделано 23 %)
+## Паритет с Bryce: 8 ✅ / 9 🟡 / 13 ⬜ из 30 (затронуто 57 %, сделано 27 %)
 
-Закрыто: fractal terrain, солнце+ambient, AA, PNG/PPM, 64-bit, CLI, **DTE→16-бит heightmap (регенерация)**.
-Каркас: Sky Lab, вода, примитивы-сферы, материалы, bump, тени, туман, отражения, DTE-граф (ядро), GUI.
+Закрыто: fractal terrain, солнце+ambient, AA, PNG/PPM, 64-bit, CLI, **DTE→16-бит heightmap**, **bump→нормаль**.
+Каркас: Sky Lab, вода, примитивы (сфера+бокс), материалы-параметры, тени, туман, отражения (вода+материалы), DTE-граф (ядро), GUI-редактор.
 Не начато: Terrain Editor, boolean/CSG, metaballs, instancing, lattice, trees, OBJ/DEM, прозрачность, источники
 света, HDRI, EXR, анимация; `.bry` сознательно нет (замена — свой JSON).
 
-Волны: WP0 ✅ · WP0.5 ✅ · WP1 ✅ · **WP2 ✅** · **WP3-ядро ✅** · дальше **WP4** (материалы + DTE-каналы:
-цвета/альфа/bump, 18 режимов, bump→нормаль, spec/reflect, прозрачность, JSON v2 с графом) →
-WP5 формы/CSG/metaballs/instancing → WP6 Terrain Editor → WP7 свет/EXR → WP8 анимация/полировка.
+Волны: WP0 ✅ · WP0.5 ✅ · WP1 ✅ · WP2 ✅ · WP3-ядро ✅ · **WP4 ✅ (материалы/объекты/редактор; JSON v2)** ·
+дальше **WP4b/WP5**: прозрачность/преломление, цилиндры/меши, DTE-материалы (цветовые Ramp, 18 режимов),
+редактор слоёв рельефа и DTE-графа в GUI, ввод чисел/undo, CSG/metaballs/instancing → WP6 Terrain Editor → WP7 свет/EXR → WP8 анимация.
 
 **Чем уже лучше Bryce (измеримо):** 64-bit native (Bryce 7 — 32-bit, стоп с 2018) · GPU-бэкенд с
 автоприёмкой ≤2/255·99 % · открытый JSON вместо закрытого Axiom · 31 автотест · ядро без зависимостей ·

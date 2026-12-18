@@ -17,7 +17,7 @@ use moraine::render::{RenderConfig, Totals};
 use moraine::scene::Scene;
 
 const SHADER: &str = include_str!("shader.wgsl");
-const UNIFORM_BYTES: usize = 14 * 16;
+const UNIFORM_BYTES: usize = 16 * 16;
 const WG: u32 = 64;
 
 // ── минимальный block_on: wgpu-фьючи на нативе резолвятся на месте ──
@@ -178,22 +178,42 @@ impl WgpuBackend {
         put4(&mut u, 4, [sky.zenith.x, sky.zenith.y, sky.zenith.z, sky.cloud_cover]);
         put4(&mut u, 5, [sky.horizon.x, sky.horizon.y, sky.horizon.z, sky.cloud_alt]);
         put4(&mut u, 6, [sky.ground.x, sky.ground.y, sky.ground.z, sky.cloud_drift]);
-        put4(&mut u, 7, [cfg.fog, cfg.exposure, scene.boulders.len() as f32, if debug_kinds { 1.0 } else { 0.0 }]);
+        put4(&mut u, 7, [cfg.fog, cfg.exposure, scene.objects.len() as f32, if debug_kinds { 1.0 } else { 0.0 }]);
         put4(&mut u, 8, [cam.pos.x, cam.pos.y, cam.pos.z, 0.0]);
         put4(&mut u, 9, [fwd.x, fwd.y, fwd.z, cam.aspect]);
         put4(&mut u, 10, [right.x, right.y, right.z, half_h]);
         put4(&mut u, 11, [up.x, up.y, up.z, 0.0]);
         put4(&mut u, 12, [w as f32, h as f32, cfg.spp as f32, cfg.seed as f32]);
         u[13 * 16..13 * 16 + 4].copy_from_slice(&sky.cloud_seed.to_le_bytes());
+        let tm = &scene.tmats;
+        put4(&mut u, 14, [tm.snow_lo, tm.snow_hi, tm.rock_slope_lo, tm.rock_slope_hi]);
+        put4(&mut u, 15, [tm.rock_rel_lo, tm.rock_rel_hi, 0.0, 0.0]);
 
-        // ── сферы: 2 vec4 на сферу ──
-        let mut sph: Vec<f32> = Vec::with_capacity(scene.boulders.len() * 8 + 8);
-        for s in &scene.boulders {
-            sph.extend_from_slice(&[s.c.x, s.c.y, s.c.z, s.r]);
-            sph.extend_from_slice(&[s.albedo.x, s.albedo.y, s.albedo.z, 0.0]);
+        // ── объекты: 3 vec4 на объект [c, kind],[r|half],[sin yaw, cos yaw, mat_idx, 0] ──
+        let mut sph: Vec<f32> = Vec::with_capacity(scene.objects.len() * 12 + 12);
+        for o in &scene.objects {
+            let (kindf, p1) = match o.shape {
+                moraine::scene::Shape::Sphere { r } => (0.0f32, [r, 0.0f32, 0.0, 0.0]),
+                moraine::scene::Shape::Box { half } => (1.0f32, [half.x, half.y, half.z, 0.0]),
+            };
+            let yaw = o.yaw_deg.to_radians();
+            sph.extend_from_slice(&[o.c.x, o.c.y, o.c.z, kindf]);
+            sph.extend_from_slice(&p1);
+            sph.extend_from_slice(&[yaw.sin(), yaw.cos(), o.mat_idx as f32, 0.0]);
         }
         if sph.is_empty() {
-            sph.extend_from_slice(&[0.0; 8]);
+            sph.extend_from_slice(&[0.0; 12]);
+        }
+        // ── материалы: 4 vec4 на материал ──
+        let mut mats: Vec<f32> = Vec::with_capacity(scene.materials.len() * 16 + 16);
+        for m in &scene.materials {
+            mats.extend_from_slice(&[m.albedo.x, m.albedo.y, m.albedo.z, m.noise_scale]);
+            mats.extend_from_slice(&[m.noise_amt, m.bump, m.bump_scale, m.spec]);
+            mats.extend_from_slice(&[m.gloss, m.reflect, 0.0, 0.0]);
+            mats.extend_from_slice(&[m.emission.x, m.emission.y, m.emission.z, 0.0]);
+        }
+        if mats.is_empty() {
+            mats.extend_from_slice(&[0.0; 16]);
         }
 
         let dev = &c.device;
@@ -210,7 +230,8 @@ impl WgpuBackend {
         let storage = wgpu::BufferUsages::STORAGE;
         let h_buf = mk_buf("heights", as_bytes(&t.h), storage);
         let b_buf = mk_buf("bmax", as_bytes(&t.bmax), storage);
-        let s_buf = mk_buf("spheres", as_bytes(&sph), storage);
+        let s_buf = mk_buf("objects", as_bytes(&sph), storage);
+        let m_buf = mk_buf("materials", as_bytes(&mats), storage);
         let u_buf = mk_buf("params", &u, storage | wgpu::BufferUsages::UNIFORM);
         let out_bytes = (w * h * 4) as u64;
         let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -235,6 +256,7 @@ impl WgpuBackend {
                 wgpu::BindGroupEntry { binding: 2, resource: s_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: m_buf.as_entire_binding() },
             ],
         });
 
@@ -322,10 +344,10 @@ pub fn classify_cpu(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Vec<u8> 
                 best = t;
                 kind = 1;
             }
-            for s in &scene.boulders {
-                if let Some(t) = s.intersect(&r, 1e-2, best) {
+            for ob in &scene.objects {
+                if let Some((t, _)) = ob.hit(&r, 1e-2, best) {
                     best = t;
-                    kind = 2;
+                    kind = ob.kind_id();
                 }
             }
             if let Some(wy) = scene.water_y {

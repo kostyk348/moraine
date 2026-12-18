@@ -1,15 +1,17 @@
 //! Ядро рендера: первичный луч → ближайшее пересечение → шейдинг → туман;
-//! отражения для воды (глубина ≤ 2), тени по направлению на солнце.
+//! отражения (вода по Френелю; материалы с `reflect > 0`), глубина ≤ 2, тени на солнце.
 //! Параллелизм: горизонтальные полосы кадра, по потоку на полосу, без локов.
 //!
 //! Границы модуля: знает Scene, Camera, математику. Не знает про файлы и CLI.
+//! Математика шейдинга совпадает с `gpu/src/shader.wgsl` (CPU — эталон приёмки WP1).
 
 use std::sync::mpsc;
 
 use crate::camera::Camera;
-use crate::math::{smoothstep, Ray, V3};
+use crate::material::{bump_h, bump_normal_at, Material};
+use crate::math::{mix, smoothstep, Ray, V3};
 use crate::noise::{fbm2, hash_u32};
-use crate::scene::{Scene, Sphere};
+use crate::scene::{Object, Scene};
 use crate::terrain::TerrainCounters;
 
 #[derive(Clone, Copy)]
@@ -44,7 +46,7 @@ enum Hit {
     None,
     Terrain,
     Water,
-    Sphere(usize),
+    Object(usize),
 }
 
 /// Главная точка входа рендера: возвращает RGB8 (w*h*3) и счётчики.
@@ -109,6 +111,7 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
     acc.rays += 1;
     let mut best = f32::INFINITY;
     let mut kind = Hit::None;
+    let mut n_geom = V3::new(0.0, 1.0, 0.0);
 
     let mut tc = TerrainCounters::default();
     if let Some(t) = scene.terrain.intersect(ray, 1e-2, 1e5, &mut tc) {
@@ -118,10 +121,11 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
     acc.blocks += tc.blocks;
     acc.cells += tc.cells;
 
-    for (i, s) in scene.boulders.iter().enumerate() {
-        if let Some(t) = s.intersect(ray, 1e-2, best) {
+    for (i, o) in scene.objects.iter().enumerate() {
+        if let Some((t, n)) = o.hit(ray, 1e-2, best) {
             best = t;
-            kind = Hit::Sphere(i);
+            kind = Hit::Object(i);
+            n_geom = n;
         }
     }
     if let Some(wy) = scene.water_y {
@@ -136,14 +140,14 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
 
     match kind {
         Hit::None => scene.sky.radiance(ray.d),
-        Hit::Terrain => shade_terrain(scene, ray, best, acc, cfg),
+        Hit::Terrain => shade_terrain(scene, ray, best, depth, acc, cfg),
         Hit::Water => shade_water(scene, ray, best, depth, acc, cfg),
-        Hit::Sphere(i) => shade_sphere(scene, &scene.boulders[i], ray, best, acc, cfg),
+        Hit::Object(i) => shade_object(scene, &scene.objects[i], ray, best, n_geom, depth, acc, cfg),
     }
 }
 
 /// Занят ли путь к бесконечности по направлению d (тень). Считает и небо-независимые
-/// препятствия: террейн и валуны.
+/// препятствия: террейн и объекты.
 fn occluded(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> bool {
     acc.shadow += 1;
     let r = Ray { o, d };
@@ -154,43 +158,122 @@ fn occluded(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> bool {
     if hit {
         return true;
     }
-    scene.boulders.iter().any(|s| s.intersect(&r, 0.05, 1e5).is_some())
+    scene.objects.iter().any(|s| s.hit(&r, 0.05, 1e5).is_some())
 }
 
-fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, acc: &mut Acc, cfg: &RenderConfig) -> V3 {
-    let p = ray.at(t);
-    let n = scene.terrain.normal(p.x, p.z);
-    let slope = 1.0 - n.y; // 0 — плато, 1 — вертикальная стена
-    let sea = scene.water_y.unwrap_or(0.0);
-    let rel = ((p.y - sea) / 125.0).clamp(0.0, 1.0);
-
-    let rock = V3::new(0.17, 0.145, 0.12);
-    let grass = V3::new(0.09, 0.20, 0.05);
-    let sand = V3::new(0.45, 0.37, 0.25);
-    let snow = V3::new(0.86, 0.88, 0.93);
-
-    // берег → трава, пятна по шуму
-    let mut albedo = grass.lerp(sand, 1.0 - smoothstep(0.0, 0.10, rel));
-    let m = fbm2(p.x * 0.013, p.z * 0.013, 4, 77, 2.0, 0.5);
-    albedo = albedo * (0.72 + 0.56 * m);
-    // склон и высота → скала
-    let rock_w = smoothstep(0.22, 0.50, slope).max(smoothstep(0.45, 0.80, rel));
-    albedo = albedo.lerp(rock, rock_w);
-    // вершины → снег (на пологих)
-    let snow_w = smoothstep(0.68, 0.86, rel) * (1.0 - smoothstep(0.30, 0.55, slope));
-    albedo = albedo.lerp(snow, snow_w);
-    // мелкая зернистость
-    let grain = fbm2(p.x * 0.09, p.z * 0.09, 3, 131, 2.1, 0.55);
-    albedo = albedo * (0.86 + 0.28 * grain);
-
+/// Общая модель освещения поверхностей (CPU ≡ WGSL `lit_surface`):
+/// прямое солнце (с тенью) + полусферический ambient, блик Блинна-Фонга при видимом солнце,
+/// самосвет. Туман не применяется — его добавляет вызывающий.
+#[allow(clippy::too_many_arguments)]
+fn lit_surface(
+    scene: &Scene,
+    p: V3,
+    n: V3,
+    rd: V3,
+    albedo: V3,
+    spec: f32,
+    gloss: f32,
+    emission: V3,
+    acc: &mut Acc,
+) -> V3 {
     let sun = scene.sky.sun_dir;
     let ndl = n.dot(sun).max(0.0);
-    let mut direct = V3::default();
+    let mut vis = 0.0f32;
     if ndl > 0.0 && !occluded(scene, p + n * 0.05, sun, acc) {
-        direct = scene.sky.sun_color * (scene.sky.sun_intensity * ndl);
+        vis = 1.0;
     }
+    let direct = scene.sky.sun_color * (scene.sky.sun_intensity * ndl * vis);
     let amb = scene.sky.hemisphere(n);
-    let col = albedo.hadamard(direct + amb);
+    let hv = (sun + (-rd)).norm();
+    let sp = if spec > 0.0 && vis > 0.0 {
+        n.dot(hv).max(0.0).powf(gloss.clamp(1.0, 512.0)) * spec * scene.sky.sun_intensity * 0.25
+    } else {
+        0.0
+    };
+    albedo.hadamard(direct + amb) + scene.sky.sun_color * sp + emission
+}
+
+fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, depth: u32, acc: &mut Acc, cfg: &RenderConfig) -> V3 {
+    let p = ray.at(t);
+    let n0 = scene.terrain.normal(p.x, p.z);
+    let slope = 1.0 - n0.y; // 0 — плато, 1 — вертикальная стена
+    let sea = scene.water_y.unwrap_or(0.0);
+    let rel = ((p.y - sea) / 125.0).clamp(0.0, 1.0);
+    let tm = &scene.tmats;
+    let m = &scene.materials;
+    let (mg, ms, mr, mn) = (m[0], m[1], m[2], m[3]);
+
+    let sand_w = 1.0 - smoothstep(0.0, 0.10, rel);
+    let rock_w = smoothstep(tm.rock_slope_lo, tm.rock_slope_hi, slope)
+        .max(smoothstep(tm.rock_rel_lo, tm.rock_rel_hi, rel));
+    let snow_w = smoothstep(tm.snow_lo, tm.snow_hi, rel) * (1.0 - smoothstep(0.30, 0.55, slope));
+
+    // веса слоёв (алгебраически равны последовательному lerp) — шум считается только для
+    // слоёв с заметным весом: экономия ~2× против 4 albedo_at на каждый пиксель
+    let k_r = 1.0 - rock_w;
+    let k_n = 1.0 - snow_w;
+    let w_g = (1.0 - sand_w) * k_r * k_n;
+    let w_s = sand_w * k_r * k_n;
+    let w_r = rock_w * k_n;
+    let w_n = snow_w;
+    let mut albedo = V3::default();
+    if w_g > 0.004 {
+        albedo = albedo + mg.albedo_at(p) * w_g;
+    }
+    if w_s > 0.004 {
+        albedo = albedo + ms.albedo_at(p) * w_s;
+    }
+    if w_r > 0.004 {
+        albedo = albedo + mr.albedo_at(p) * w_r;
+    }
+    if w_n > 0.004 {
+        albedo = albedo + mn.albedo_at(p) * w_n;
+    }
+    // мелкое зерно рельефа (как в v0.4.1): bump_h с масштабом 0.09
+    let grain = bump_h(p, 0.09);
+    albedo = albedo * (0.86 + 0.28 * grain);
+
+    let bl = |g: f32, s: f32, r: f32, n: f32| -> f32 { mix(mix(mix(g, s, sand_w), r, rock_w), n, snow_w) };
+    let bump = bl(mg.bump, ms.bump, mr.bump, mn.bump);
+    let bscale = bl(mg.bump_scale, ms.bump_scale, mr.bump_scale, mn.bump_scale);
+    let spec = bl(mg.spec, ms.spec, mr.spec, mn.spec);
+    let gloss = bl(mg.gloss, ms.gloss, mr.gloss, mn.gloss);
+    let refl = bl(mg.reflect, ms.reflect, mr.reflect, mn.reflect);
+    let emis = mg.emission.lerp(ms.emission, sand_w).lerp(mr.emission, rock_w).lerp(mn.emission, snow_w);
+
+    let n = bump_normal_at(p, n0, bump, bscale);
+    let direct = lit_surface(scene, p, n, ray.d, albedo, spec, gloss, emis, acc);
+    let mut col = direct;
+    if refl > 1e-3 && depth < 2 {
+        let rdir = ray.d.reflect(n);
+        let r = trace(scene, &Ray { o: p + n * 0.05, d: rdir }, depth + 1, acc, cfg);
+        col = col.lerp(r, refl.min(1.0));
+    }
+    apply_fog(scene, col, ray.d, t, cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shade_object(
+    scene: &Scene,
+    obj: &Object,
+    ray: &Ray,
+    t: f32,
+    n_geom: V3,
+    depth: u32,
+    acc: &mut Acc,
+    cfg: &RenderConfig,
+) -> V3 {
+    let p = ray.at(t);
+    let mat: &Material = &obj.material;
+    let n = mat.bump_normal(p, n_geom);
+    let albedo = mat.albedo_at(p);
+    let direct = lit_surface(scene, p, n, ray.d, albedo, mat.spec, mat.gloss, mat.emission, acc);
+    let mut col = direct;
+    if mat.reflect > 1e-3 && depth < 2 {
+        let rdir = ray.d.reflect(n);
+        let r = trace(scene, &Ray { o: p + n * 0.05, d: rdir }, depth + 1, acc, cfg);
+        col = col.lerp(r, mat.reflect.min(1.0));
+    }
     apply_fog(scene, col, ray.d, t, cfg)
 }
 
@@ -218,10 +301,7 @@ fn shade_water(
         if depth < 2 {
             trace(
                 scene,
-                &Ray {
-                    o: p + V3::new(0.0, 0.05, 0.0),
-                    d: rdir,
-                },
+                &Ray { o: p + V3::new(0.0, 0.05, 0.0), d: rdir },
                 depth + 1,
                 acc,
                 cfg,
@@ -239,32 +319,6 @@ fn shade_water(
     col = col
         + scene.sky.sun_color
             * ((sd.powf(700.0) * 14.0 + sd.powf(60.0) * 0.20) * scene.sky.sun_intensity);
-    apply_fog(scene, col, ray.d, t, cfg)
-}
-
-fn shade_sphere(
-    scene: &Scene,
-    s: &Sphere,
-    ray: &Ray,
-    t: f32,
-    acc: &mut Acc,
-    cfg: &RenderConfig,
-) -> V3 {
-    let p = ray.at(t);
-    let n = (p - s.c).norm();
-    let sun = scene.sky.sun_dir;
-    let ndl = n.dot(sun).max(0.0);
-    let mut direct = V3::default();
-    if ndl > 0.0 && !occluded(scene, p + n * 0.05, sun, acc) {
-        direct = scene.sky.sun_color * (scene.sky.sun_intensity * ndl);
-    }
-    let m = fbm2(p.x * 0.11, p.y * 0.11 + p.z * 0.07, 4, 55, 2.0, 0.55);
-    let albedo = s.albedo * (0.70 + 0.60 * m);
-    let amb = scene.sky.hemisphere(n);
-    let hv = (sun + (-ray.d)).norm();
-    let spec = n.dot(hv).max(0.0).powf(48.0) * 0.35;
-    let col = albedo.hadamard(direct + amb)
-        + scene.sky.sun_color * (spec * scene.sky.sun_intensity * 0.25);
     apply_fog(scene, col, ray.d, t, cfg)
 }
 

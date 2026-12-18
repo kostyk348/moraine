@@ -15,7 +15,7 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.4.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.5.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
            --out PATH         выходной файл: .png (по умолчанию frame.png) или .ppm\n\
@@ -33,9 +33,11 @@ fn print_help() {
            --dry              отключить воду\n\
            --help             эта справка\n\
          \n\
-         Схема сцены v1: version, name, camera{{pos,target,fov_y_deg}},\n\
+         Схема сцены v2: version, name, camera{{pos,target,fov_y_deg}},\n\
          sky{{sun_az_deg,sun_el_deg,cloud_cover,fog,ambient,exposure}},\n\
-         terrain{{seed,n,sea_level,water}}, boulders[{{c,r,albedo}}]."
+         terrain{{seed,n,sea_level,water,materials{{grass,sand,rock,snow,snow_line,rock_slope,rock_rel}}}},\n\
+         objects[{{kind:\"sphere\",center,r,material}} | {{kind:\"box\",center,size,yaw_deg,material}}];\n\
+         файлы v1 (boulders) читаются."
     );
 }
 
@@ -173,7 +175,7 @@ fn main() {
     let cam = doc.camera.to_camera(aspect);
 
     let t0 = Instant::now();
-    let scene = doc.params.build_with_boulders(doc.boulders.clone());
+    let scene = doc.params.build_with_objects(doc.objects.clone());
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let cfg = RenderConfig {
@@ -187,7 +189,7 @@ fn main() {
     };
     let be = backend::by_name(&backend_name);
     println!(
-        "moraine: backend {} ({:?}), сцена «{}», terrain {n}x{n} cells, cell {:.3}, max_h {:.1}, build {:.1} ms, water {}, seed {}, sun {:.1}°/{:.1}°, dte={}, boulders {}",
+        "moraine: backend {} ({:?}), сцена «{}», terrain {n}x{n} cells, cell {:.3}, max_h {:.1}, build {:.1} ms, water {}, seed {}, sun {:.1}°/{:.1}°, dte={}, objects {}",
         be.name(),
         be.status(),
         doc.name,
@@ -199,7 +201,7 @@ fn main() {
         doc.params.sun_az_deg,
         doc.params.sun_el_deg,
         doc.params.terrain_dte.is_some(),
-        scene.boulders.len(),
+        scene.objects.len(),
         n = doc.params.terrain_n
     );
 

@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.5.0 — 2026-12-18 (WP4: материалы, объекты сцены, редактор в GUI)
+
+### Ядро (`moraine`)
+- **`src/material.rs`**: `Material { albedo, noise_scale, noise_amt, bump, bump_scale, spec, gloss, reflect, emission }`,
+  `TerrainMaterials { grass, sand, rock, snow, snow_line, rock_slope, rock_rel }`. Шум альбедо:
+  `albedo*(1+amt*(2·fbm(x·s, z·s+y·s/2, 4 окт, seed 77)−1))`; bump: градиент fBm(3 окт, seed 131) центральной
+  разностью `e=0.5/s`, нормаль не уходит под горизонт (y≥0.05); пресеты слоёв/камня.
+- **`src/scene.rs`**: `Shape::{Sphere{r}, Box{half}}`, `Object { c, shape, yaw_deg, material, mat_idx }`
+  (`hit` — сфера/слэб-тест бокса в локальной системе с поворотом yaw; вход снаружи и выход изнутри; `normal_at`);
+  `Scene { objects, materials (0..4 — слои рельефа, далее материалы объектов), tmats }`;
+  `SceneParams.terrain_materials`; `default_objects()`, `build_with_objects()`.
+- **`src/render.rs`**: общая модель `lit_surface` — солнце·тень + полусферический ambient + Блинн-Фонг
+  `pow(n·h, gloss)·spec·I·0.25` (только при видимом солнце) + emission; рельеф: 4 материала-слоя, веса
+  (алгебра = последовательный lerp), шум альбедо только для слоёв с весом >0.004; bump/spec/gloss/reflect
+  смешиваются той же цепочкой; объекты: bump/альбедо/spec/reflect/emission своего материала;
+  отражения `reflect>0` до глубины 2; тени и отражения учитывают боксы.
+- **`src/scene_doc.rs`**: формат **v2** — `terrain.materials` (4 материала + snow_line/rock_slope/rock_rel),
+  `objects[] = {kind:"sphere", center, r, material}` | `{kind:"box", center, size:[hx,hy,hz], yaw_deg, material}`;
+  чтение **v1** сохранено (`boulders` → сферы с материалом-камнем; v1+`materials` → ошибка «версии 2»);
+  `version` 1..2; строгая валидация (albedo 0..8, noise_amt 0..1, bump 0..4, bump_scale (0..100],
+  spec 0..4, gloss 1..512, reflect 0..1, emission 0..16; пути `objects[i].…`, `terrain.materials.grass.…`).
+- CLI: `--scene/--save-scene` работают с v2; `objects N` в логе.
+
+### GPU (WGSL ≡ CPU)
+- `g_mats` (4 vec4/материал), `g_objs` (3 vec4/объект: `[c, kind]`, `[r|half]`, `[sin,cos,mat_idx,0]`),
+  uniform 14→16 vec4 (`tmat0/tmat1` — пороги слоёв); `mat_at/mat_albedo/bump_h/bump_n`, `object_hit`
+  (сфера+бокс), `Surf`, `lit_surface`, `shade_terrain/shade_object`, итеративный `trace_all`
+  (отражения до глубины 2, туман по слоям, вода как раньше), debug-kinds 0/1/2/3/4.
+- `moraine-gpu --objects-demo`: демо-сцена (бокс, золотой шар `reflect 0.55`, лавовый бокс `emission`)
+  для приёмки CPU↔GPU новых путей.
+
+### GUI (редактор) — `moraine-ui`
+- `MoraineApp.doc: SceneDoc` (камера + параметры + объекты), старт из `scenes/start.moraine.json` (v1/v2).
+- **Правая панель «04 ОБЪЕКТЫ»**: список (5 на страницу, `‹ 1/N ›`), выбор строки; `+ СФЕРА`, `+ БОКС`,
+  `× УДАЛИТЬ`; вкладки `ФОРМА | МАТЕРИАЛ`: X/Z/Y, радиус (или SX/SY/SZ), поворот Y; пресеты
+  КАМЕНЬ/ПЕСОК/МОХ/СНЕГ/ЗОЛОТО/ЛАВА; слайдеры АЛЬБЕДО R/G/B, ШУМ, BUMP, БЛИК, ГЛЯНЕЦ, ОТРАЖЕНИЕ.
+- **Орбита камеры**: drag по кадру — вращение вокруг target, колесо — зум (60..2600), двойной клик — сброс STUDY 07;
+  камера пишется в `camera` сцены.
+- SAVE SCENE пишет документ v2 (камера, материалы, объекты); компактный слайдер (строка 32 px) и ритм
+  панелей под экран 1456×764; окно 1420×748 (min 1180×700).
+- Исправлено: коллизия имён `Shape` (egui) → `ObjShape` (moraine).
+
+### Проверено
+- Тесты ядра: **37/37** (+6: material×3, scene box/yaw/материалы×2, scene_doc v2/v1-совместимость).
+- GPU-приёмка (CPU↔GPU): default 160×90×1 — mean 0.007/255, 99.986 % ≤2, PASS;
+  `--objects-demo` (бокс+золото-отражение+эмиссия) — mean 0.007/255, 99.986 % ≤2, PASS.
+- Кадр 640×360×8: lum 127.9 / std 45.6 / sat 38.5 % — визуально совпадает с v0.4.1 (материалы дали
+  шум-альбедо по слоям и bump-нормали); CPU 6217.9 мс (2.84 Mray; было 1.30 с — плата за шум материалов,
+  см. DECISION §11).
+- Сцена `scenes/study-07.moraine.json` перегенерирована в v2 (round-trip тесты).
+
 ## 0.4.1 — 2026-12-17 (арт-проход: свет, палитра, скалы вместо «яиц»)
 
 Диагноз: кадр был блёклым (lum std 44–48, sat 20 %, 0 тёмных пикселей <45): солнце за спиной камеры

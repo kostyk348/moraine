@@ -31,6 +31,7 @@ fn main() {
     let mut spp = 8u32;
     let mut params = SceneParams::default();
     let mut mode = String::from("compare");
+    let mut objects_demo = false;
     let mut tol = 2u8;
     let mut min_pass = 0.99f64;
 
@@ -65,6 +66,7 @@ fn main() {
         }
         match a {
             "--dry" => params.water = false,
+            "--objects-demo" => objects_demo = true,
             "--help" | "-h" => {
                 println!(
                     "moraine-gpu — GPU-бэкенд Moraine (wgpu compute)\n\
@@ -74,6 +76,7 @@ fn main() {
                      --w N --h N              разрешение (640x360)\n\
                      --spp N                  сэмплов на пиксель (8)\n\
                      --terrain N --seed N --fog X --exposure X --dry\n\
+                     --objects-demo           демо-объекты: бокс, золотой шар (reflect), лавовый бокс (emission)\n\
                      --tol N                  допуск на пиксель в 1/255 (2)\n\
                      --min-pass F             минимальная доля пикселей в допуске (0.99)\n\
                      \n\
@@ -94,7 +97,61 @@ fn main() {
         }
     };
     println!("moraine-gpu: адаптер {info}");
-    let scene = params.build();
+    let scene = if objects_demo {
+        use moraine::material::Material;
+        use moraine::scene::Object;
+        let mut objs = params.default_objects();
+        objs.push(Object::boxx(
+            V3::new(480.0, 20.0, 900.0),
+            V3::new(12.0, 9.0, 8.0),
+            25.0,
+            Material {
+                albedo: V3::new(0.35, 0.33, 0.30),
+                noise_scale: 0.05,
+                noise_amt: 0.30,
+                bump: 0.60,
+                bump_scale: 0.08,
+                spec: 0.25,
+                gloss: 24.0,
+                reflect: 0.0,
+                emission: V3::new(0.0, 0.0, 0.0),
+            },
+        ));
+        objs.push(Object::sphere(
+            V3::new(532.0, 27.0, 915.0),
+            11.0,
+            Material {
+                albedo: V3::new(0.95, 0.70, 0.25),
+                noise_scale: 0.01,
+                noise_amt: 0.05,
+                bump: 0.0,
+                bump_scale: 0.1,
+                spec: 0.80,
+                gloss: 96.0,
+                reflect: 0.55,
+                emission: V3::new(0.0, 0.0, 0.0),
+            },
+        ));
+        objs.push(Object::boxx(
+            V3::new(586.0, 20.0, 934.0),
+            V3::new(10.0, 7.0, 10.0),
+            -15.0,
+            Material {
+                albedo: V3::new(0.25, 0.05, 0.02),
+                noise_scale: 0.06,
+                noise_amt: 0.40,
+                bump: 0.50,
+                bump_scale: 0.12,
+                spec: 0.10,
+                gloss: 16.0,
+                reflect: 0.0,
+                emission: V3::new(1.4, 0.25, 0.04),
+            },
+        ));
+        params.build_with_objects(objs)
+    } else {
+        params.build()
+    };
     let cam = Camera {
         pos: V3::new(512.0, 84.0, 1120.0),
         target: V3::new(505.0, 30.0, 400.0),
