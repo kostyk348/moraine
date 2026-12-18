@@ -83,6 +83,55 @@ impl HeightField {
         self.h[iz * (self.n + 1) + ix]
     }
 
+    /// Применяет правки рельефа (Terrain Editor, WP7): raise/flatten по сетке точечно
+    /// (только ячейки в радиусе правки), затем пересчитывает max_h и bmax. O(Σ r²/cell² + n²).
+    pub fn apply_edits(&mut self, edits: &[crate::scene::TerrainEdit]) {
+        if edits.is_empty() {
+            return;
+        }
+        let row = self.n + 1;
+        for e in edits {
+            let (ex, ez, er) = e.center_radius();
+            if !(er > 0.0) {
+                continue;
+            }
+            let ix0 = ((ex - er) / self.cell).floor().max(0.0) as usize;
+            let ix1 = (((ex + er) / self.cell).ceil() as usize).min(self.n);
+            let iz0 = ((ez - er) / self.cell).floor().max(0.0) as usize;
+            let iz1 = (((ez + er) / self.cell).ceil() as usize).min(self.n);
+            for iz in iz0..=iz1 {
+                let z = iz as f32 * self.cell;
+                for ix in ix0..=ix1 {
+                    let x = ix as f32 * self.cell;
+                    let mut v = self.h[iz * row + ix];
+                    e.apply(x, z, &mut v);
+                    self.h[iz * row + ix] = v;
+                }
+            }
+        }
+        // пересчёт максимумов (max_h + блочные bmax) — O(n²)
+        self.max_h = f32::NEG_INFINITY;
+        for &v in &self.h {
+            if v > self.max_h {
+                self.max_h = v;
+            }
+        }
+        self.bmax.fill(f32::NEG_INFINITY);
+        let (block, bn) = (self.block, self.bn);
+        for iz in 0..self.n {
+            for ix in 0..self.n {
+                let c = self.h[iz * row + ix]
+                    .max(self.h[iz * row + ix + 1])
+                    .max(self.h[(iz + 1) * row + ix])
+                    .max(self.h[(iz + 1) * row + ix + 1]);
+                let bi = (iz / block) * bn + (ix / block);
+                if c > self.bmax[bi] {
+                    self.bmax[bi] = c;
+                }
+            }
+        }
+    }
+
     /// Билинейная высота в точке (x, z); координаты вне поля прижимаются к краю.
     pub fn height_clamped(&self, x: f32, z: f32) -> f32 {
         let gx = (x / self.cell).clamp(0.0, self.n as f32 - 1e-4);

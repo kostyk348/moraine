@@ -19,6 +19,75 @@ pub enum Shape {
     Sphere { r: f32 },
     /// Полуразмеры (hx, hy, hz); ящик может быть повёрнут на yaw_deg вокруг Y.
     Box { half: V3 },
+    /// Вертикальный усечённый конус (цилиндр при r0=r1, конус при r1≈0): низ в c.y радиуса r0,
+    /// верх в c.y+h радиуса r1 (WP7). Поворот вокруг Y не влияет.
+    Cylinder { r0: f32, r1: f32, h: f32 },
+    /// Процедурная ель (WP7): h — высота; при сборке сцены разворачивается в ствол + 3 конуса.
+    Tree { h: f32 },
+}
+
+/// Разброс копий объекта (узел 19, инстансы): count копий (1..=32), центр в c, смещения
+/// в диске радиуса radius (детерминированный хэш от seed), высота — по рельефу.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstancesSpec {
+    pub count: u32,
+    pub radius: f32,
+    pub seed: u32,
+}
+
+/// Правка рельефа (узел 16, Terrain Editor): применяется в `HeightField::apply_edits`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TerrainEdit {
+    /// Поднять/опустить на delta (метры) с плавным спадом smoothstep к краю radius.
+    Raise { x: f32, z: f32, radius: f32, delta: f32 },
+    /// Подтянуть к высоте target с силой strength (0..1) и спадом к краю radius.
+    Flatten { x: f32, z: f32, radius: f32, target: f32, strength: f32 },
+}
+
+impl TerrainEdit {
+    pub fn center_radius(&self) -> (f32, f32, f32) {
+        match *self {
+            TerrainEdit::Raise { x, z, radius, .. } | TerrainEdit::Flatten { x, z, radius, .. } => (x, z, radius),
+        }
+    }
+    /// Вклад правки в высоту точки (x, z).
+    #[inline]
+    pub fn apply(&self, x: f32, z: f32, h: &mut f32) {
+        match *self {
+            TerrainEdit::Raise { x: ex, z: ez, radius, delta } => {
+                let w = edit_falloff(x, z, ex, ez, radius);
+                *h += delta * w;
+            }
+            TerrainEdit::Flatten { x: ex, z: ez, radius, target, strength } => {
+                let w = (edit_falloff(x, z, ex, ez, radius) * strength).clamp(0.0, 1.0);
+                *h = *h + (target - *h) * w;
+            }
+        }
+    }
+}
+
+#[inline]
+fn edit_falloff(x: f32, z: f32, ex: f32, ez: f32, radius: f32) -> f32 {
+    if !(radius > 0.0) {
+        return 0.0;
+    }
+    let d = ((x - ex) * (x - ex) + (z - ez) * (z - ez)).sqrt();
+    if d >= radius {
+        return 0.0;
+    }
+    let t = 1.0 - d / radius;
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Детерминированное [0,1) от индекса и seed (для инстансов; не зависит от платформы).
+fn hash_unit(i: u32, seed: u32) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B1) ^ seed.wrapping_mul(0x85EB_CA77);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
 /// Объект сцены: геометрия + материал (inline; в Scene получает индекс материала).
@@ -31,20 +100,36 @@ pub struct Object {
     pub material: Material,
     /// Индекс в `Scene.materials`; выставляется при сборке сцены (в документе 0).
     pub mat_idx: usize,
+    /// Инстансы (WP7): None — один объект.
+    pub instances: Option<InstancesSpec>,
 }
 
 impl Object {
     pub fn sphere(c: V3, r: f32, material: Material) -> Self {
-        Object { c, shape: Shape::Sphere { r }, yaw_deg: 0.0, material, mat_idx: 0 }
+        Object { c, shape: Shape::Sphere { r }, yaw_deg: 0.0, material, mat_idx: 0, instances: None }
     }
     pub fn boxx(c: V3, half: V3, yaw_deg: f32, material: Material) -> Self {
-        Object { c, shape: Shape::Box { half }, yaw_deg, material, mat_idx: 0 }
+        Object { c, shape: Shape::Box { half }, yaw_deg, material, mat_idx: 0, instances: None }
     }
-    /// Код типа для kind-карты: 2 — сфера, 4 — бокс (0 небо, 1 рельеф, 3 вода).
+    /// Цилиндр/усечённый конус: низ в c.y (r0), верх в c.y+h (r1).
+    pub fn cylinder(c: V3, r0: f32, r1: f32, h: f32, material: Material) -> Self {
+        Object { c, shape: Shape::Cylinder { r0, r1, h }, yaw_deg: 0.0, material, mat_idx: 0, instances: None }
+    }
+    /// Процедурная ель высотой h (разворачивается при сборке сцены).
+    pub fn tree(c: V3, h: f32) -> Self {
+        Object { c, shape: Shape::Tree { h }, yaw_deg: 0.0, material: Material::default(), mat_idx: 0, instances: None }
+    }
+    /// Задать инстансы (разброс копий по диску).
+    pub fn with_instances(mut self, count: u32, radius: f32, seed: u32) -> Self {
+        self.instances = Some(InstancesSpec { count, radius, seed });
+        self
+    }
+    /// Код типа для kind-карты: 2 — сфера, 4 — бокс, 5 — цилиндр/конус (0 небо, 1 рельеф, 3 вода).
     pub fn kind_id(&self) -> u8 {
         match self.shape {
             Shape::Sphere { .. } => 2,
             Shape::Box { .. } => 4,
+            Shape::Cylinder { .. } | Shape::Tree { .. } => 5,
         }
     }
     /// Габаритный радиус (для отбраковки/камеры).
@@ -52,6 +137,8 @@ impl Object {
         match self.shape {
             Shape::Sphere { r } => r,
             Shape::Box { half } => half.len(),
+            Shape::Cylinder { r0, r1, h } => (r0.max(r1).powi(2) + h * h).sqrt(),
+            Shape::Tree { h } => h,
         }
     }
 
@@ -135,6 +222,55 @@ impl Object {
                 let nw = V3::new(c * ln.x + s * ln.z, ln.y, -s * ln.x + c * ln.z);
                 Some((t_hit, nw))
             }
+            Shape::Cylinder { r0, r1, h } => {
+                let ox = ray.o.x - self.c.x;
+                let oz = ray.o.z - self.c.z;
+                let oy = ray.o.y - self.c.y;
+                let (dx, dy, dz) = (ray.d.x, ray.d.y, ray.d.z);
+                let k = (r1 - r0) / h;
+                let rr = r0 + k * oy;
+                let a = dx * dx + dz * dz - k * k * dy * dy;
+                let b = 2.0 * (ox * dx + oz * dz - k * dy * rr);
+                let cc = ox * ox + oz * oz - rr * rr;
+                let mut best: Option<(f32, V3)> = None;
+                if a.abs() > 1e-12 {
+                    let disc = b * b - 4.0 * a * cc;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        for t in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
+                            if t > tmin && t < tmax {
+                                let y = oy + t * dy;
+                                if y >= 0.0 && y <= h {
+                                    let x = ox + t * dx;
+                                    let z = oz + t * dz;
+                                    let ry = r0 + k * y;
+                                    let n = V3::new(x, -k * ry, z).norm();
+                                    if best.map_or(true, |(bt, _)| t < bt) {
+                                        best = Some((t, n));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if dy.abs() > 1e-9 {
+                    for (yy, rad, ny) in [(0.0f32, r0, -1.0f32), (h, r1, 1.0f32)] {
+                        if rad <= 1e-6 {
+                            continue;
+                        }
+                        let t = (yy - oy) / dy;
+                        if t > tmin && t < tmax {
+                            let x = ox + t * dx;
+                            let z = oz + t * dz;
+                            if x * x + z * z <= rad * rad && best.map_or(true, |(bt, _)| t < bt) {
+                                best = Some((t, V3::new(0.0, ny, 0.0)));
+                            }
+                        }
+                    }
+                }
+                best
+            }
+            Shape::Tree { .. } => None,
         }
     }
 
@@ -142,6 +278,18 @@ impl Object {
     pub fn normal_at(&self, p: V3) -> V3 {
         match self.shape {
             Shape::Sphere { .. } => (p - self.c).norm(),
+            Shape::Cylinder { r0, r1, h } => {
+                let rel = p - self.c;
+                let k = (r1 - r0) / h;
+                if rel.y <= 1e-4 {
+                    V3::new(0.0, -1.0, 0.0)
+                } else if rel.y >= h - 1e-4 {
+                    V3::new(0.0, 1.0, 0.0)
+                } else {
+                    V3::new(rel.x, -k * (r0 + k * rel.y), rel.z).norm()
+                }
+            }
+            Shape::Tree { .. } => V3::new(0.0, 1.0, 0.0),
             Shape::Box { half } => {
                 let yaw = self.yaw_deg.to_radians();
                 let (s, c) = (yaw.sin(), yaw.cos());
@@ -213,6 +361,92 @@ impl Light {
     }
 }
 
+/// Предел объектов в собранной Scene (с учётом елей и инстансов).
+pub const MAX_SCENE_OBJECTS: usize = 160;
+
+/// Позиции копий объекта: без инстансов — [(c, 0)], иначе count точек в диске radius
+/// (детерминированный хэш от seed); высота — по рельефу с сохранением dy = c.y − h(c.x, c.z).
+fn placements(o: &Object, terrain: &HeightField) -> Vec<(V3, f32)> {
+    let out0 = vec![(o.c, 0.0)];
+    let Some(spec) = &o.instances else {
+        return out0;
+    };
+    let n = spec.count.clamp(1, 32) as usize;
+    if n == 1 {
+        return out0;
+    }
+    let dy = o.c.y - terrain.height_clamped(o.c.x, o.c.z);
+    let r = spec.radius.max(0.0);
+    let mut v = Vec::with_capacity(n);
+    v.push((o.c, 0.0));
+    for i in 1..n {
+        let h1 = hash_unit(i as u32, spec.seed);
+        let h2 = hash_unit(i as u32, spec.seed ^ 0x9E37_79B9);
+        let h3 = hash_unit(i as u32, spec.seed ^ 0x85EB_CA6B);
+        let ang = h1 * std::f32::consts::TAU;
+        let rad = r * h2.sqrt();
+        let x = (o.c.x + ang.cos() * rad).clamp(2.0, terrain.size - 2.0);
+        let z = (o.c.z + ang.sin() * rad).clamp(2.0, terrain.size - 2.0);
+        let y = terrain.height_clamped(x, z) + dy;
+        v.push((V3::new(x, y, z), (h3 - 0.5) * 360.0));
+    }
+    v
+}
+
+/// Ель: ствол (усечённый цилиндр) + 3 яруса конусов; материалы — кора и хвоя.
+fn expand_tree(o: &Object) -> Vec<Object> {
+    let Shape::Tree { h } = o.shape else {
+        return vec![o.clone()];
+    };
+    let bark = Material {
+        albedo: V3::new(0.16, 0.10, 0.062),
+        noise_scale: 0.09,
+        noise_amt: 0.35,
+        bump: 0.45,
+        bump_scale: 0.22,
+        spec: 0.06,
+        gloss: 6.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
+    };
+    let leaf = Material {
+        albedo: V3::new(0.040, 0.105, 0.032),
+        noise_scale: 0.07,
+        noise_amt: 0.55,
+        bump: 0.90,
+        bump_scale: 0.28,
+        spec: 0.10,
+        gloss: 14.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
+    };
+    let c = o.c;
+    let mut v = Vec::with_capacity(4);
+    v.push(Object {
+        c: V3::new(c.x, c.y, c.z),
+        shape: Shape::Cylinder { r0: h * 0.055, r1: h * 0.030, h: h * 0.34 },
+        yaw_deg: o.yaw_deg,
+        material: bark,
+        mat_idx: 0,
+        instances: None,
+    });
+    for (y0, r, th) in [(0.26f32, 0.30f32, 0.42f32), (0.56, 0.22, 0.34), (0.82, 0.15, 0.22)] {
+        v.push(Object {
+            c: V3::new(c.x, c.y + h * y0, c.z),
+            shape: Shape::Cylinder { r0: h * r, r1: h * 0.012, h: h * th },
+            yaw_deg: o.yaw_deg,
+            material: leaf,
+            mat_idx: 0,
+            instances: None,
+        });
+    }
+    v
+}
+
 pub struct Scene {
     pub terrain: HeightField,
     pub water_y: Option<f32>,
@@ -258,6 +492,8 @@ pub struct SceneParams {
     pub lights: Vec<Light>,
     /// Карта окружения HDRI (equirect .pfm/.exr); None — аналитическое небо.
     pub env: Option<Arc<EnvMap>>,
+    /// Правки рельефа (Terrain Editor, WP7): raise/flatten поверх процедурной карты.
+    pub terrain_edits: Vec<TerrainEdit>,
 }
 
 impl Default for SceneParams {
@@ -278,6 +514,7 @@ impl Default for SceneParams {
             sun_soft_deg: 0.0,
             lights: Vec::new(),
             env: None,
+            terrain_edits: Vec::new(),
         }
     }
 }
@@ -306,12 +543,13 @@ impl SceneParams {
     pub fn build_with_objects(&self, objects: Vec<Object>) -> Scene {
         let size = 1024.0f32;
         let seed = self.seed;
-        let terrain = match &self.terrain_dte {
+        let mut terrain = match &self.terrain_dte {
             Some(g) => crate::dte::heightfield(g, g.output, self.terrain_n, size, -12.0, 170.0),
             None => HeightField::from_fn(self.terrain_n, size, move |x, z| {
                 terrain_height(x, z, size, seed)
             }),
         };
+        terrain.apply_edits(&self.terrain_edits);
         let sea = self.sea_level;
         let sky = Sky {
             sun_dir: self.sun_dir(),
@@ -332,8 +570,23 @@ impl SceneParams {
         debug_assert_eq!(LAYER_SAND, 1);
         debug_assert_eq!(LAYER_ROCK, 2);
         debug_assert_eq!(LAYER_SNOW, 3);
-        let mut objects = objects;
-        objects.truncate(64);
+        // WP7: раскрытие елей (tree → ствол + 3 конуса) и инстансов (count копий по диску, высота по рельефу)
+        let mut expanded: Vec<Object> = Vec::new();
+        for o in objects {
+            for (pos, dyaw) in placements(&o, &terrain) {
+                let mut oo = o.clone();
+                oo.instances = None;
+                oo.c = pos;
+                oo.yaw_deg = o.yaw_deg + dyaw;
+                if matches!(oo.shape, Shape::Tree { .. }) {
+                    expanded.extend(expand_tree(&oo));
+                } else {
+                    expanded.push(oo);
+                }
+            }
+        }
+        let mut objects = expanded;
+        objects.truncate(MAX_SCENE_OBJECTS);
         for o in &mut objects {
             o.mat_idx = materials.len();
             materials.push(o.material);
@@ -475,5 +728,84 @@ mod tests {
         assert_eq!(s.objects[1].mat_idx, 5);
         assert_eq!(s.materials[5], gold);
         assert_eq!(s.materials[s.objects[1].mat_idx].reflect, 0.8);
+    }
+}
+
+#[cfg(test)]
+mod wp7_tests {
+    use super::*;
+    use crate::math::Ray;
+
+    #[test]
+    fn cylinder_hit_side_caps_and_cone() {
+        let m = Material::default();
+        let c = Object::cylinder(V3::new(0.0, 0.0, 0.0), 2.0, 2.0, 10.0, m.clone());
+        // сбоку в центр: вход на x=-2
+        let r = Ray { o: V3::new(-10.0, 5.0, 0.0), d: V3::new(1.0, 0.0, 0.0) };
+        let (t, n) = c.hit(&r, 1e-2, 1e5).expect("бок цилиндра");
+        assert!((t - 8.0).abs() < 1e-4, "t={t}");
+        assert!((n - V3::new(-1.0, 0.0, 0.0)).len() < 1e-5, "n={n:?}");
+        // сверху: крышка y=10, нормаль +Y
+        let rd = Ray { o: V3::new(0.5, 20.0, 0.2), d: V3::new(0.0, -1.0, 0.0) };
+        let (t2, n2) = c.hit(&rd, 1e-2, 1e5).expect("крышка");
+        assert!((t2 - 10.0).abs() < 1e-4, "t2={t2}");
+        assert!(n2.y > 0.99);
+        // мимо оси
+        let rm = Ray { o: V3::new(3.0, 20.0, 0.0), d: V3::new(0.0, -1.0, 0.0) };
+        assert!(c.hit(&rm, 1e-2, 1e5).is_none());
+        // конус r0=4 → r1=0, h=8: на y=4 радиус 2 → вход x=-2 при старте с x=-10 → t=8
+        let cone = Object::cylinder(V3::new(0.0, 0.0, 0.0), 4.0, 0.0, 8.0, m);
+        let r3 = Ray { o: V3::new(-10.0, 4.0, 0.0), d: V3::new(1.0, 0.0, 0.0) };
+        let (t3, n3) = cone.hit(&r3, 1e-2, 1e5).expect("бок конуса");
+        assert!((t3 - 8.0).abs() < 1e-3, "t3={t3}");
+        assert!(n3.x < 0.8 && n3.y > 0.2, "наклонная нормаль: {n3:?}");
+    }
+
+    #[test]
+    fn tree_expands_and_instances_are_deterministic() {
+        let mut p = SceneParams::default();
+        p.terrain_n = 48;
+        let mk = || vec![Object::tree(V3::new(480.0, 30.0, 900.0), 30.0).with_instances(5, 60.0, 7)];
+        let s = p.build_with_objects(mk());
+        assert_eq!(s.objects.len(), 5 * 4, "5 елей × (ствол + 3 конуса)");
+        assert!(s.objects.iter().all(|o| matches!(o.shape, Shape::Cylinder { .. })));
+        let s2 = p.build_with_objects(mk());
+        let a: Vec<V3> = s.objects.iter().map(|o| o.c).collect();
+        let b: Vec<V3> = s2.objects.iter().map(|o| o.c).collect();
+        assert_eq!(a, b, "инстансы детерминированы");
+        assert_eq!(s.objects[0].c, V3::new(480.0, 30.0, 900.0), "первая копия — исходный центр");
+        // каждая ель стоит на рельефе: низ ствола = height_clamped(x,z) + dy
+        let dy = 30.0 - p.build().terrain.height_clamped(480.0, 900.0);
+        let c4 = s.objects[4].c;
+        let h = p.build().terrain.height_clamped(c4.x, c4.z);
+        assert!((c4.y - (h + dy)).abs() < 1.0, "ель на рельефе: {} vs {}", c4.y, h + dy);
+        // лимит объектов соблюдён
+        let big = vec![Object::sphere(V3::new(400.0, 30.0, 900.0), 3.0, Material::default()).with_instances(32, 50.0, 1); 8];
+        assert_eq!(p.build_with_objects(big).objects.len(), MAX_SCENE_OBJECTS);
+    }
+
+    #[test]
+    fn terrain_edits_raise_flatten_and_bounds() {
+        let mut p = SceneParams::default();
+        p.terrain_n = 48;
+        let base = p.build();
+        let mx = base.terrain.height_clamped(480.0, 900.0);
+        let far0 = base.terrain.height_clamped(120.0, 120.0);
+        let mut p2 = p.clone();
+        p2.terrain_edits = vec![TerrainEdit::Raise { x: 480.0, z: 900.0, radius: 60.0, delta: 20.0 }];
+        let s2 = p2.build();
+        let m2 = s2.terrain.height_clamped(480.0, 900.0);
+        assert!(m2 > mx + 15.0 && m2 <= mx + 20.5, "центр поднят на ~delta (с учётом билинейной сетки): {mx:.1} → {m2:.1}");
+        assert!((s2.terrain.height_clamped(120.0, 120.0) - far0).abs() < 1e-4, "вне радиуса — без изменений");
+        assert!(s2.terrain.max_h > base.terrain.max_h - 0.01);
+        // flatten приводит к target в центре
+        let mut p3 = p.clone();
+        p3.terrain_edits = vec![TerrainEdit::Flatten { x: 480.0, z: 900.0, radius: 40.0, target: 50.0, strength: 1.0 }];
+        let s3 = p3.build();
+        let h3 = s3.terrain.height_clamped(480.0, 900.0);
+        assert!(h3 > mx + 12.0 && (h3 - 50.0).abs() < 6.0, "flatten тянет к target (билинейно): {mx:.1} → {h3:.1}");
+        // bmax пересчитан: блок у правки содержит новую высоту
+        let bi_max = s2.terrain.bmax.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(bi_max >= s2.terrain.max_h - 0.01, "bmax покрывает max_h");
     }
 }

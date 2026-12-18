@@ -24,7 +24,7 @@
 use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
-use crate::scene::{Light, LightKind, Object, Scene, SceneParams, Shape};
+use crate::scene::{InstancesSpec, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
 pub const MIN_VERSION: u32 = 1;
@@ -127,7 +127,19 @@ impl SceneDoc {
             let sep = if i == 3 { "" } else { "," };
             s.push_str(&format!("      \"{name}\": {}{sep}\n", mat_json(m)));
         }
-        s.push_str("    }},\n");
+        if p.terrain_edits.is_empty() {
+            s.push_str("    }},\n");
+        } else {
+            s.push_str("    },\n    \"edits\": [");
+            for (i, e) in p.terrain_edits.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str("\n      ");
+                s.push_str(&edit_json(e));
+            }
+            s.push_str("\n    ]},\n");
+        }
         s.push_str("  \"objects\": [");
         for (i, o) in self.objects.iter().enumerate() {
             if i > 0 {
@@ -137,14 +149,26 @@ impl SceneDoc {
             match o.shape {
                 Shape::Sphere { r } => {
                     s.push_str(&format!(
-                        "{{\"kind\": \"sphere\", \"center\": [{}, {}, {}], \"r\": {}, \"material\": {}}}",
-                        o.c.x, o.c.y, o.c.z, r, mat_json(&o.material)
+                        "{{\"kind\": \"sphere\", \"center\": [{}, {}, {}], \"r\": {}, \"material\": {}{}}}",
+                        o.c.x, o.c.y, o.c.z, r, mat_json(&o.material), inst_json(o)
                     ));
                 }
                 Shape::Box { half } => {
                     s.push_str(&format!(
-                        "{{\"kind\": \"box\", \"center\": [{}, {}, {}], \"size\": [{}, {}, {}], \"yaw_deg\": {}, \"material\": {}}}",
-                        o.c.x, o.c.y, o.c.z, half.x, half.y, half.z, o.yaw_deg, mat_json(&o.material)
+                        "{{\"kind\": \"box\", \"center\": [{}, {}, {}], \"size\": [{}, {}, {}], \"yaw_deg\": {}, \"material\": {}{}}}",
+                        o.c.x, o.c.y, o.c.z, half.x, half.y, half.z, o.yaw_deg, mat_json(&o.material), inst_json(o)
+                    ));
+                }
+                Shape::Cylinder { r0, r1, h } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"cylinder\", \"center\": [{}, {}, {}], \"r0\": {}, \"r1\": {}, \"h\": {}, \"material\": {}{}}}",
+                        o.c.x, o.c.y, o.c.z, r0, r1, h, mat_json(&o.material), inst_json(o)
+                    ));
+                }
+                Shape::Tree { h } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"tree\", \"center\": [{}, {}, {}], \"height\": {}{}}}",
+                        o.c.x, o.c.y, o.c.z, h, inst_json(o)
                     ));
                 }
             }
@@ -244,7 +268,7 @@ impl SceneDoc {
 
         if let Some(te) = get(o, "terrain") {
             let to = as_obj(te, "terrain")?;
-            check_keys(to, &["seed", "n", "sea_level", "water", "materials"], "terrain")?;
+            check_keys(to, &["seed", "n", "sea_level", "water", "materials", "edits"], "terrain")?;
             p.seed = want_u32(to, "seed", "terrain")?;
             p.terrain_n = want_u32(to, "n", "terrain")? as usize;
             if !(8..=4096).contains(&p.terrain_n) {
@@ -262,6 +286,22 @@ impl SceneDoc {
                     return Err("terrain.materials: поле появилось в версии 2 (у файла version 1)".to_string());
                 }
                 p.terrain_materials = parse_terrain_materials(mt, "terrain.materials")?;
+            }
+            if let Some(ed) = get(to, "edits") {
+                if !v2 {
+                    return Err("terrain.edits: поле появилось в версии 2 (у файла version 1)".to_string());
+                }
+                let J::Arr(items) = ed else {
+                    return Err("terrain.edits: ожидался массив".to_string());
+                };
+                if items.len() > 256 {
+                    return Err(format!("terrain.edits: {} > 256", items.len()));
+                }
+                let mut ve = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    ve.push(parse_edit(it, &format!("terrain.edits[{i}]"))?);
+                }
+                p.terrain_edits = ve;
             }
         }
 
@@ -285,7 +325,7 @@ impl SceneDoc {
                     };
                     match kind.as_str() {
                         "sphere" => {
-                            check_keys(oo, &["kind", "center", "r", "material"], &ctx)?;
+                            check_keys(oo, &["kind", "center", "r", "material", "instances"], &ctx)?;
                             let c = want_vec3(oo, "center", &ctx)?;
                             let r = want_num(oo, "r", &ctx)?;
                             if !(r > 0.0 && r.is_finite()) {
@@ -295,10 +335,12 @@ impl SceneDoc {
                                 Some(m) => parse_material(m, &format!("{ctx}.material"))?,
                                 None => Material::default(),
                             };
-                            v.push(Object::sphere(V3::new(c[0], c[1], c[2]), r, mat));
+                            let mut ob = Object::sphere(V3::new(c[0], c[1], c[2]), r, mat);
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
                         }
                         "box" => {
-                            check_keys(oo, &["kind", "center", "size", "yaw_deg", "material"], &ctx)?;
+                            check_keys(oo, &["kind", "center", "size", "yaw_deg", "material", "instances"], &ctx)?;
                             let c = want_vec3(oo, "center", &ctx)?;
                             let sz = want_vec3(oo, "size", &ctx)?;
                             if sz.iter().any(|v| !(*v > 0.0 && v.is_finite())) {
@@ -312,16 +354,52 @@ impl SceneDoc {
                                 Some(m) => parse_material(m, &format!("{ctx}.material"))?,
                                 None => Material::default(),
                             };
-                            v.push(Object::boxx(
+                            let mut ob = Object::boxx(
                                 V3::new(c[0], c[1], c[2]),
                                 V3::new(sz[0], sz[1], sz[2]),
                                 yaw,
                                 mat,
-                            ));
+                            );
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
+                        }
+                        "cylinder" => {
+                            check_keys(oo, &["kind", "center", "r0", "r1", "h", "material", "instances"], &ctx)?;
+                            let c = want_vec3(oo, "center", &ctx)?;
+                            let r0 = want_num(oo, "r0", &ctx)?;
+                            let r1 = want_num(oo, "r1", &ctx)?;
+                            let h = want_num(oo, "h", &ctx)?;
+                            if !(r0 >= 0.0 && r1 >= 0.0 && r0.is_finite() && r1.is_finite()) {
+                                return Err(format!("{ctx}.r0/r1: радиусы должны быть >= 0"));
+                            }
+                            if !(r0 > 0.0 || r1 > 0.0) {
+                                return Err(format!("{ctx}: оба радиуса нулевые"));
+                            }
+                            if !(h > 0.0 && h.is_finite()) {
+                                return Err(format!("{ctx}.h: высота должна быть > 0"));
+                            }
+                            let mat = match get(oo, "material") {
+                                Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+                                None => Material::default(),
+                            };
+                            let mut ob = Object::cylinder(V3::new(c[0], c[1], c[2]), r0, r1, h, mat);
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
+                        }
+                        "tree" => {
+                            check_keys(oo, &["kind", "center", "height", "instances"], &ctx)?;
+                            let c = want_vec3(oo, "center", &ctx)?;
+                            let h = want_num(oo, "height", &ctx)?;
+                            if !(h > 0.5 && h.is_finite() && h <= 200.0) {
+                                return Err(format!("{ctx}.height: высота должна быть 0.5..200"));
+                            }
+                            let mut ob = Object::tree(V3::new(c[0], c[1], c[2]), h);
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
                         }
                         other => {
                             return Err(format!(
-                                "{ctx}.kind: ожидалось \"sphere\" или \"box\", получено «{other}»"
+                                "{ctx}.kind: ожидалось \"sphere\", \"box\", \"cylinder\" или \"tree\", получено «{other}»"
                             ));
                         }
                     }
@@ -831,6 +909,93 @@ fn want_vec3(o: &[(String, J)], k: &str, ctx: &str) -> Result<[f32; 3], String> 
 }
 
 
+/// Фрагмент `, "instances": {...}` для JSON объекта (пустая строка, если инстансов нет).
+fn inst_json(o: &Object) -> String {
+    match &o.instances {
+        Some(i) if i.count > 1 => format!(
+            ", \"instances\": {{\"count\": {}, \"radius\": {}, \"seed\": {}}}",
+            i.count, i.radius, i.seed
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Разбор необязательного поля `instances` (узел 19, WP7).
+fn parse_instances(oo: &[(String, J)], ctx: &str) -> Result<Option<InstancesSpec>, String> {
+    let Some(i) = get(oo, "instances") else {
+        return Ok(None);
+    };
+    let ictx = format!("{ctx}.instances");
+    let io = as_obj(i, &ictx)?;
+    check_keys(io, &["count", "radius", "seed"], &ictx)?;
+    let cnt = want_num(io, "count", &ictx)?;
+    if cnt.fract() != 0.0 || !(1.0..=32.0).contains(&cnt) {
+        return Err(format!("{ictx}.count: нужно целое 1..32"));
+    }
+    let radius = opt_num(io, "radius", 60.0, &ictx)?;
+    if !(0.0..=400.0).contains(&radius) {
+        return Err(format!("{ictx}.radius: нужно 0..400"));
+    }
+    let seed = opt_num(io, "seed", 1.0, &ictx)?;
+    if seed.fract() != 0.0 || !(0.0..=1.0e6).contains(&seed) {
+        return Err(format!("{ictx}.seed: нужно целое 0..1000000"));
+    }
+    Ok(Some(InstancesSpec { count: cnt as u32, radius, seed: seed as u32 }))
+}
+
+fn edit_json(e: &TerrainEdit) -> String {
+    match *e {
+        TerrainEdit::Raise { x, z, radius, delta } => format!(
+            "{{\"op\": \"raise\", \"x\": {x}, \"z\": {z}, \"radius\": {radius}, \"delta\": {delta}}}"
+        ),
+        TerrainEdit::Flatten { x, z, radius, target, strength } => format!(
+            "{{\"op\": \"flatten\", \"x\": {x}, \"z\": {z}, \"radius\": {radius}, \"target\": {target}, \"strength\": {strength}}}"
+        ),
+    }
+}
+
+/// Разбор одной правки рельефа (узел 16, WP7).
+fn parse_edit(it: &J, ctx: &str) -> Result<TerrainEdit, String> {
+    let oo = as_obj(it, ctx)?;
+    let op = match get(oo, "op") {
+        Some(J::Str(s)) => s.clone(),
+        Some(_) => return Err(format!("{ctx}.op: ожидалась строка")),
+        None => return Err(format!("{ctx}.op: поле обязательно")),
+    };
+    let x = want_num(oo, "x", ctx)?;
+    let z = want_num(oo, "z", ctx)?;
+    if !(x.is_finite() && z.is_finite() && (-256.0..=1280.0).contains(&x) && (-256.0..=1280.0).contains(&z)) {
+        return Err(format!("{ctx}: x/z вне -256..1280"));
+    }
+    let radius = want_num(oo, "radius", ctx)?;
+    if !(radius > 0.0 && radius <= 400.0) {
+        return Err(format!("{ctx}.radius: нужно (0..400]"));
+    }
+    match op.as_str() {
+        "raise" => {
+            check_keys(oo, &["op", "x", "z", "radius", "delta"], ctx)?;
+            let delta = want_num(oo, "delta", ctx)?;
+            if !(-80.0..=80.0).contains(&delta) {
+                return Err(format!("{ctx}.delta: нужно -80..80"));
+            }
+            Ok(TerrainEdit::Raise { x, z, radius, delta })
+        }
+        "flatten" => {
+            check_keys(oo, &["op", "x", "z", "radius", "target", "strength"], ctx)?;
+            let target = want_num(oo, "target", ctx)?;
+            if !(target > -100.0 && target <= 400.0) {
+                return Err(format!("{ctx}.target: нужно -100..400"));
+            }
+            let strength = opt_num(oo, "strength", 1.0, ctx)?;
+            if !(0.0..=1.0).contains(&strength) {
+                return Err(format!("{ctx}.strength: нужно 0..1"));
+            }
+            Ok(TerrainEdit::Flatten { x, z, radius, target, strength })
+        }
+        other => Err(format!("{ctx}.op: ожидалось \"raise\" или \"flatten\", получено «{other}»")),
+    }
+}
+
 fn light_json(l: &Light) -> String {
     match l.kind {
         LightKind::Point => format!(
@@ -1052,7 +1217,7 @@ mod tests {
             ("{\"version\": 1, \"terrain\": {\"seed\": 7, \"n\": 64, \"water\": 1}}", "true/false"),
             // v2-специфичные
             ("{\"version\": 2, \"boulders\": []}", "неизвестное поле «boulders»"),
-            ("{\"version\": 2, \"objects\": [{\"kind\": \"cone\", \"center\": [1,2,3]}]}", "sphere\" или \"box"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"cone\", \"center\": [1,2,3]}]}", "objects[0].kind"),
             ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 0}]}", "objects[0].r"),
             ("{\"version\": 2, \"objects\": [{\"kind\": \"box\", \"center\": [1,2,3], \"size\": [1,-2,3]}]}", "objects[0].size"),
             ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2], \"r\": 1}]}", "objects[0].center"),
@@ -1183,5 +1348,62 @@ mod wp6_tests {
         assert!(back.params.lights.is_empty());
         assert!(back.params.sun_soft_deg == 0.0);
         assert!(back.env_path.is_none());
+    }
+}
+
+#[cfg(test)]
+mod wp7_tests {
+    use super::*;
+
+    #[test]
+    fn cylinder_tree_instances_edits_roundtrip() {
+        let mut p = SceneParams::default();
+        p.terrain_edits = vec![
+            TerrainEdit::Raise { x: 480.0, z: 900.0, radius: 48.0, delta: 12.0 },
+            TerrainEdit::Raise { x: 520.0, z: 860.0, radius: 36.0, delta: -6.5 },
+            TerrainEdit::Flatten { x: 500.0, z: 900.0, radius: 60.0, target: 30.0, strength: 0.8 },
+        ];
+        let mut doc = SceneDoc::from_params(&p);
+        doc.objects.clear();
+        doc.objects.push(Object::cylinder(
+            V3::new(430.0, 14.0, 880.0),
+            9.0,
+            4.0,
+            22.0,
+            Material::boulder(),
+        ));
+        doc.objects.push(Object::cylinder(V3::new(470.0, 14.0, 860.0), 0.001, 8.0, 26.0, Material::rock()));
+        doc.objects.push(Object::tree(V3::new(500.0, 18.0, 900.0), 30.0));
+        doc.objects.push(
+            Object::sphere(V3::new(420.0, 16.0, 920.0), 6.0, Material::boulder())
+                .with_instances(14, 70.0, 3),
+        );
+        let js = doc.to_json();
+        let back = SceneDoc::from_json(&js).expect("round-trip");
+        assert_eq!(doc, back);
+        assert!(js.contains("\"kind\": \"cylinder\""));
+        assert!(js.contains("\"kind\": \"tree\""));
+        assert!(js.contains("\"instances\": {\"count\": 14"));
+        assert!(js.contains("\"edits\""));
+    }
+
+    #[test]
+    fn bad_wp7_fields_error_with_path() {
+        let cases: Vec<(String, &str)> = vec![
+            (r#"{"version": 2, "objects": [{"kind": "cylinder", "center": [1,2,3], "r0": 0, "r1": 0, "h": 5}]}"#.into(), "objects[0]: оба радиуса нулевые"),
+            (r#"{"version": 2, "objects": [{"kind": "cylinder", "center": [1,2,3], "r0": 3, "r1": 1, "h": 0}]}"#.into(), "objects[0].h"),
+            (r#"{"version": 2, "objects": [{"kind": "tree", "center": [1,2,3], "height": 0.2}]}"#.into(), "objects[0].height"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [1,2,3], "r": 2, "instances": {"count": 40}}]}"#.into(), "objects[0].instances.count"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [1,2,3], "r": 2, "instances": {"count": 3, "radius": 900}}]}"#.into(), "objects[0].instances.radius"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [1,2,3], "r": 2, "instances": {"count": 3, "wat": 1}}]}"#.into(), "неизвестное поле «wat»"),
+            (r#"{"version": 2, "objects": [{"kind": "cone"}]}"#.into(), "objects[0].kind"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "edits": [{"op": "carve", "x": 5, "z": 5, "radius": 10}]}}"#.into(), "terrain.edits[0].op"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "edits": [{"op": "raise", "x": 5, "z": 5, "radius": 10, "delta": 500}]}}"#.into(), "terrain.edits[0].delta"),
+            (r#"{"version": 2, "terrain": {"seed": 1, "n": 32, "edits": [{"op": "flatten", "x": 5, "z": 5, "radius": 10, "target": 20, "strength": 2}]}}"#.into(), "terrain.edits[0].strength"),
+        ];
+        for (js, want) in cases {
+            let err = SceneDoc::from_json(&js).unwrap_err();
+            assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
+        }
     }
 }

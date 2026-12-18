@@ -226,6 +226,9 @@ impl WgpuBackend {
             let (kindf, p1) = match o.shape {
                 moraine::scene::Shape::Sphere { r } => (0.0f32, [r, 0.0f32, 0.0, 0.0]),
                 moraine::scene::Shape::Box { half } => (1.0f32, [half.x, half.y, half.z, 0.0]),
+                moraine::scene::Shape::Cylinder { r0, r1, h } => (2.0f32, [r0, r1, h, 0.0]),
+                // Tree разворачивается при сборке сцены; сюда не попадает
+                moraine::scene::Shape::Tree { .. } => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
             };
             let yaw = o.yaw_deg.to_radians();
             sph.extend_from_slice(&[o.c.x, o.c.y, o.c.z, kindf]);

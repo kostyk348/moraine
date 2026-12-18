@@ -427,11 +427,90 @@ fn obj_miss() -> ObjHit {
     return ObjHit(false, -1.0, vec3<f32>(0.0, 1.0, 0.0));
 }
 
+// Усечённый конус/цилиндр (CPU ≡ Object::hit, Shape::Cylinder): низ в c.y (r0), верх в c.y+h (r1).
+fn cylinder_hit(c: vec3<f32>, dims: vec3<f32>, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> ObjHit {
+    let r0 = dims.x;
+    let r1 = dims.y;
+    let h = dims.z;
+    let ox = o.x - c.x;
+    let oz = o.z - c.z;
+    let oy = o.y - c.y;
+    let dx = d.x;
+    let dy = d.y;
+    let dz = d.z;
+    let k = (r1 - r0) / h;
+    let rr = r0 + k * oy;
+    let a = dx * dx + dz * dz - k * k * dy * dy;
+    let b = 2.0 * (ox * dx + oz * dz - k * dy * rr);
+    let cc = ox * ox + oz * oz - rr * rr;
+    var bhit = false;
+    var bt = 1e30;
+    var bn = vec3<f32>(0.0, 1.0, 0.0);
+    if (abs(a) > 1e-12) {
+        let disc = b * b - 4.0 * a * cc;
+        if (disc >= 0.0) {
+            let sq = sqrt(disc);
+            for (var s = 0; s < 2; s++) {
+                var t = (-b - sq) / (2.0 * a);
+                if (s == 1) {
+                    t = (-b + sq) / (2.0 * a);
+                }
+                if (t > tmin && t < tmax) {
+                    let y = oy + t * dy;
+                    if (y >= 0.0 && y <= h) {
+                        let x = ox + t * dx;
+                        let z = oz + t * dz;
+                        let ry = r0 + k * y;
+                        let n = normalize(vec3<f32>(x, -k * ry, z));
+                        if (!bhit || t < bt) {
+                            bhit = true;
+                            bt = t;
+                            bn = n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (abs(dy) > 1e-9) {
+        for (var s = 0; s < 2; s++) {
+            var yy = 0.0;
+            var rad = r0;
+            var ny = -1.0;
+            if (s == 1) {
+                yy = h;
+                rad = r1;
+                ny = 1.0;
+            }
+            if (rad > 1e-6) {
+                let t = (yy - oy) / dy;
+                if (t > tmin && t < tmax) {
+                    let x = ox + t * dx;
+                    let z = oz + t * dz;
+                    if (x * x + z * z <= rad * rad && (!bhit || t < bt)) {
+                        bhit = true;
+                        bt = t;
+                        bn = vec3<f32>(0.0, ny, 0.0);
+                    }
+                }
+            }
+        }
+    }
+    if (bhit) {
+        return ObjHit(true, bt, bn);
+    }
+    return obj_miss();
+}
+
 fn object_hit(i: i32, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> ObjHit {
     let p0 = g_objs[i * 3];
     let p1 = g_objs[i * 3 + 1];
     let p2 = g_objs[i * 3 + 2];
     let c = p0.xyz;
+    if (p0.w > 1.5) {
+        // цилиндр/усечённый конус (WP7): p1.xyz = (r0, r1, h)
+        return cylinder_hit(c, p1.xyz, o, d, tmin, tmax);
+    }
     if (p0.w < 0.5) {
         // сфера: p1.x = r
         let r = p1.x;
@@ -901,8 +980,10 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> Hit {
             hn = oh.n;
             if (g_objs[i * 3].w < 0.5) {
                 kind = 2;
-            } else {
+            } else if (g_objs[i * 3].w < 1.5) {
                 kind = 4;
+            } else {
+                kind = 5;
             }
         }
     }

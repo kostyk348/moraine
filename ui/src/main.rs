@@ -24,10 +24,10 @@ use eframe::egui::{
     Painter, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
 use moraine::backend::{CpuBackend, RenderBackend};
-use moraine::math::V3;
+use moraine::math::{Ray, V3};
 use moraine::render::{RenderConfig, Totals};
 use moraine::material::Material;
-use moraine::scene::{Light, LightKind, Object, SceneParams, Shape as ObjShape};
+use moraine::scene::{InstancesSpec, Light, LightKind, Object, SceneParams, Shape as ObjShape, TerrainEdit};
 use moraine::scene_doc::{CameraSpec, SceneDoc};
 use moraine_gpu::{probe, WgpuBackend};
 
@@ -374,6 +374,10 @@ struct MoraineApp {
     tab: EdTab,
     sel_obj: usize,
     obj_page: usize,
+    /// Приближённая сетка высот 48×48 для кисти рельефа (seed, высоты).
+    brush_grid: Option<(u32, Vec<f32>)>,
+    /// Последняя точка мазка кисти (анти-дребезг).
+    last_dab: Option<(f32, f32)>,
 }
 
 impl MoraineApp {
@@ -418,6 +422,8 @@ impl MoraineApp {
             tab: EdTab::Shape,
             sel_obj: 0,
             obj_page: 0,
+            brush_grid: None,
+            last_dab: None,
         }
     }
 
@@ -769,6 +775,14 @@ impl MoraineApp {
             if dot == EMBER { EMBER } else { MUTED },
         );
 
+        p.text(
+            pos2(stage.right() - pad, sy),
+            Align2::RIGHT_TOP,
+            tr(self.lang, "brushhint"),
+            FontId::new(9.0, f.mono.clone()),
+            DIM,
+        );
+
         // подписи под кадром
         let cap_y = stage.bottom() - pad - 13.0;
         p.text(
@@ -813,7 +827,7 @@ impl MoraineApp {
         if resp.double_clicked() {
             self.doc.camera = CameraSpec::study07();
             cam_changed = true;
-        } else if resp.dragged() {
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             let cam = &self.doc.camera;
             let t = V3::new(cam.target[0], cam.target[1], cam.target[2]);
@@ -846,11 +860,115 @@ impl MoraineApp {
         } else if resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::Grab);
         }
+        // Terrain Editor (WP7): ПКМ-перетаскивание по кадру — кисть рельефа (Ctrl — опустить).
+        if resp.dragged_by(egui::PointerButton::Secondary) {
+            if let Some(pp) = ctx.pointer_interact_pos() {
+                if img.contains(pp) {
+                    let u = (pp.x - img.left()) / img.width();
+                    let v = (pp.y - img.top()) / img.height();
+                    let cam = self.doc.camera.to_camera(img.width() / img.height());
+                    let ray = cam.ray(u, v);
+                    let down = ui.input(|i| i.modifiers.ctrl);
+                    if self.sculpt_at(&ray, down) {
+                        self.presets_active = None;
+                        self.auto_full = false;
+                        self.dirty_since = Some(Instant::now());
+                    }
+                    ctx.set_cursor_icon(CursorIcon::Grabbing);
+                }
+            }
+        }
         if cam_changed {
             self.presets_active = None;
             self.auto_full = false;
             self.dirty_since = Some(Instant::now());
         }
+    }
+
+    /// Приближённая сетка рельефа 48×48 (базовый fBm по seed) — для кисти и постановки объектов.
+    fn ensure_grid(&mut self) {
+        const GN: usize = 48;
+        let seed = self.doc.params.seed;
+        let need = match &self.brush_grid {
+            Some((s, _)) => *s != seed,
+            None => true,
+        };
+        if need || self.brush_grid.as_ref().map_or(true, |(_, g)| g.len() != (GN + 1) * (GN + 1)) {
+            let row = GN + 1;
+            let mut gh = vec![0f32; row * row];
+            for iz in 0..=GN {
+                let z = iz as f32 / GN as f32 * 1024.0;
+                for ix in 0..=GN {
+                    let x = ix as f32 / GN as f32 * 1024.0;
+                    gh[iz * row + ix] = moraine::scene::terrain_height(x, z, 1024.0, seed);
+                }
+            }
+            self.brush_grid = Some((seed, gh));
+        }
+    }
+
+    /// Высота рельефа в точке: билинейно по приближённой сетке + все правки (террейн-эдит).
+    fn approx_height(&self, x: f32, z: f32) -> f32 {
+        const GN: usize = 48;
+        let Some((_, gh)) = &self.brush_grid else {
+            return 0.0;
+        };
+        let gx = (x / 1024.0 * GN as f32).clamp(0.0, GN as f32 - 1e-4);
+        let gz = (z / 1024.0 * GN as f32).clamp(0.0, GN as f32 - 1e-4);
+        let ix = gx as usize;
+        let iz = gz as usize;
+        let tx = gx - ix as f32;
+        let tz = gz - iz as f32;
+        let row = GN + 1;
+        let top = gh[iz * row + ix] + (gh[iz * row + ix + 1] - gh[iz * row + ix]) * tx;
+        let bot = gh[(iz + 1) * row + ix] + (gh[(iz + 1) * row + ix + 1] - gh[(iz + 1) * row + ix]) * tx;
+        let mut v = top + (bot - top) * tz;
+        for e in &self.doc.params.terrain_edits {
+            e.apply(x, z, &mut v);
+        }
+        v
+    }
+
+    /// Высота земли для постановки нового объекта (строит сетку при необходимости).
+    fn ground_y(&mut self, x: f32, z: f32) -> f32 {
+        self.ensure_grid();
+        self.approx_height(x, z)
+    }
+
+    /// Кисть рельефа (Terrain Editor, узел 16): луч из камеры через пиксель → первое пересечение
+    /// с приближённой сеткой высот (шаг 2.0 мира, до 1500) → TerrainEdit::Raise (Ctrl — вниз).
+    /// Не чаще, чем раз в 0.3 радиуса кисти; лимит 256 правок. O(шаги · E).
+    fn sculpt_at(&mut self, ray: &Ray, down: bool) -> bool {
+        if self.doc.params.terrain_edits.len() >= 256 {
+            return false;
+        }
+        self.ensure_grid();
+        let mut t = 1.0f32;
+        let mut hit: Option<V3> = None;
+        while t < 1500.0 {
+            let pos = ray.o + ray.d * t;
+            if pos.x > 0.0 && pos.x < 1024.0 && pos.z > 0.0 && pos.z < 1024.0 {
+                let h = self.approx_height(pos.x, pos.z);
+                if pos.y <= h {
+                    hit = Some(V3::new(pos.x, h, pos.z));
+                    break;
+                }
+            }
+            t += 2.0;
+        }
+        let Some(p) = hit else {
+            return false;
+        };
+        let radius = 46.0f32;
+        if let Some((lx, lz)) = self.last_dab {
+            if (lx - p.x) * (lx - p.x) + (lz - p.z) * (lz - p.z) < (radius * 0.3) * (radius * 0.3) {
+                return false;
+            }
+        }
+        let delta = if down { -6.0 } else { 6.0 };
+        self.doc.params.terrain_edits.push(TerrainEdit::Raise { x: p.x, z: p.z, radius, delta });
+        self.last_dab = Some((p.x, p.z));
+        true
     }
 
     fn paint_editor(&mut self, ui: &Ui, p: &Painter, rect: Rect) {
@@ -894,6 +1012,11 @@ impl MoraineApp {
                         tr(self.lang, "kindbox"),
                         format!("{:.0}×{:.0}×{:.0} · {:.0}°", half.x, half.y, half.z, o.yaw_deg),
                     ),
+                    ObjShape::Cylinder { r0, r1, h } => (
+                        tr(self.lang, "kindcyl"),
+                        format!("r {:.0}→{:.0} · h {:.0}", r0, r1, h),
+                    ),
+                    ObjShape::Tree { h } => (tr(self.lang, "kindtree"), format!("h {:.0}", h)),
                 }
             } else {
                 let l = &self.doc.params.lights[idx - n_obj];
@@ -949,14 +1072,19 @@ impl MoraineApp {
         );
         y += 22.0;
 
-        let bw = (w - 12.0) / 4.0;
-        let b1 = Rect::from_min_size(pos2(x, y), vec2(bw, 22.0));
-        let b2 = Rect::from_min_size(pos2(x + bw + 4.0, y), vec2(bw, 22.0));
-        let b3 = Rect::from_min_size(pos2(x + 2.0 * (bw + 4.0), y), vec2(bw, 22.0));
-        let b4 = Rect::from_min_size(pos2(x + 3.0 * (bw + 4.0), y), vec2(bw, 22.0));
-        if chip(ui, p, &f, b1, "addsph", tr(self.lang, "addsphere"), false) && n_obj < 64 {
-            let sea = self.doc.params.sea_level;
-            let k = n as f32;
+        let bw = (w - 9.0) / 4.0;
+        let row1 = [
+            Rect::from_min_size(pos2(x, y), vec2(bw, 22.0)),
+            Rect::from_min_size(pos2(x + bw + 3.0, y), vec2(bw, 22.0)),
+            Rect::from_min_size(pos2(x + 2.0 * (bw + 3.0), y), vec2(bw, 22.0)),
+            Rect::from_min_size(pos2(x + 3.0 * (bw + 3.0), y), vec2(bw, 22.0)),
+        ];
+        let bw2 = (w - 4.0) / 2.0;
+        let b_light = Rect::from_min_size(pos2(x, y + 25.0), vec2(bw2, 22.0));
+        let b_del = Rect::from_min_size(pos2(x + bw2 + 4.0, y + 25.0), vec2(bw2, 22.0));
+        let sea = self.doc.params.sea_level;
+        let k = n_obj as f32;
+        if chip(ui, p, &f, row1[0], "addsph", tr(self.lang, "addsphere"), false) && n_obj < 64 {
             let c = V3::new(450.0 + (k * 23.0) % 150.0, sea + 7.0, 905.0 - (k * 11.0) % 40.0);
             self.doc.objects.push(Object::sphere(
                 c,
@@ -967,9 +1095,7 @@ impl MoraineApp {
             self.obj_page = self.sel_obj / per_page;
             changed = true;
         }
-        if chip(ui, p, &f, b2, "addbox", tr(self.lang, "addbox"), false) && n_obj < 64 {
-            let sea = self.doc.params.sea_level;
-            let k = n as f32;
+        if chip(ui, p, &f, row1[1], "addbox", tr(self.lang, "addbox"), false) && n_obj < 64 {
             let c = V3::new(470.0 + (k * 17.0) % 120.0, sea + 7.0, 915.0 - (k * 9.0) % 30.0);
             self.doc.objects.push(Object::boxx(
                 c,
@@ -981,18 +1107,34 @@ impl MoraineApp {
             self.obj_page = self.sel_obj / per_page;
             changed = true;
         }
-        // четвёртая кнопка — новый прожектор (WP6); переставляем раскладку: +СФЕРА, +БОКС, +СВЕТ, ×УДАЛИТЬ
-        let bb1 = Rect::from_min_size(pos2(x, y), vec2(bw, 22.0));
-        let bb2 = Rect::from_min_size(pos2(x + bw + 4.0, y), vec2(bw, 22.0));
-        let bb3 = Rect::from_min_size(pos2(x + 2.0 * (bw + 4.0), y), vec2(bw, 22.0));
-        let bb4 = Rect::from_min_size(pos2(x + 3.0 * (bw + 4.0), y), vec2(bw, 22.0));
-        let _ = (bb1, bb2, b3, b4);
-        if chip(ui, p, &f, bb3, "addlight", tr(self.lang, "addlight"), false) && n_l < 32 {
-            let k = n_l as f32;
+        if chip(ui, p, &f, row1[2], "addcyl", tr(self.lang, "addcyl"), false) && n_obj < 64 {
+            let (cx, cz) = (465.0 + (k * 29.0) % 110.0, 912.0 - (k * 13.0) % 34.0);
+            let gy = self.ground_y(cx, cz);
+            self.doc.objects.push(Object::cylinder(
+                V3::new(cx, gy - 1.0, cz),
+                8.5,
+                6.0,
+                22.0,
+                Material::rock().with_albedo(V3::new(0.34, 0.31, 0.27)),
+            ));
+            self.sel_obj = self.doc.objects.len() - 1;
+            self.obj_page = self.sel_obj / per_page;
+            changed = true;
+        }
+        if chip(ui, p, &f, row1[3], "addtree", tr(self.lang, "addtree"), false) && n_obj < 64 {
+            let (cx, cz) = (505.0 + (k * 31.0) % 120.0, 904.0 - (k * 17.0) % 30.0);
+            let gy = self.ground_y(cx, cz);
+            self.doc.objects.push(Object::tree(V3::new(cx, gy - 0.5, cz), 30.0));
+            self.sel_obj = self.doc.objects.len() - 1;
+            self.obj_page = self.sel_obj / per_page;
+            changed = true;
+        }
+        if chip(ui, p, &f, b_light, "addlight", tr(self.lang, "addlight"), false) && n_l < 32 {
+            let kk = n_l as f32;
             let pos = V3::new(
-                440.0 + (k * 37.0) % 140.0,
+                440.0 + (kk * 37.0) % 140.0,
                 self.doc.params.sea_level + 46.0,
-                880.0 - (k * 23.0) % 50.0,
+                880.0 - (kk * 23.0) % 50.0,
             );
             let t = V3::new(self.doc.camera.target[0], self.doc.camera.target[1], self.doc.camera.target[2]);
             let dir = (t - pos).norm();
@@ -1003,7 +1145,7 @@ impl MoraineApp {
             self.obj_page = self.sel_obj / per_page;
             changed = true;
         }
-        if chip(ui, p, &f, bb4, "delobj", tr(self.lang, "delobj"), false) && n > 0 {
+        if chip(ui, p, &f, b_del, "delobj", tr(self.lang, "delobj"), false) && n > 0 {
             if self.sel_obj >= n_obj {
                 let li = self.sel_obj - n_obj;
                 if li < n_l {
@@ -1016,7 +1158,7 @@ impl MoraineApp {
             self.sel_obj = if m == 0 { 0 } else { self.sel_obj.min(m - 1) };
             changed = true;
         }
-        y += 28.0;
+        y += 54.0;
 
         if self.sel_obj >= n_obj && n_l > 0 {
             // Светильник (WP6): вместо вкладок ФОРМА/МАТЕРИАЛ/ОПТИКА — свойства источника света.
@@ -1156,8 +1298,65 @@ impl MoraineApp {
                                     changed = true;
                                 }
                             }
+                        ObjShape::Cylinder { r0, r1, h } => {
+                            let mut v = *r0;
+                            if slider(ui, p, &f, x, y, w, "objr0", tr(self.lang, "objr0"), &mut v, 0.0, 40.0, 8.0, |v| format!("{v:.1}")) {
+                                *r0 = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                            let mut v = *r1;
+                            if slider(ui, p, &f, x, y, w, "objr1", tr(self.lang, "objr1"), &mut v, 0.0, 40.0, 6.0, |v| format!("{v:.1}")) {
+                                *r1 = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                            let mut v = *h;
+                            if slider(ui, p, &f, x, y, w, "objcylh", tr(self.lang, "objh"), &mut v, 2.0, 120.0, 22.0, |v| format!("{v:.1}")) {
+                                *h = v;
+                                changed = true;
+                            }
+                            y += 34.0;
+                        }
+                        ObjShape::Tree { h } => {
+                            let mut v = *h;
+                            if slider(ui, p, &f, x, y, w, "objtreeh", tr(self.lang, "objh"), &mut v, 4.0, 90.0, 30.0, |v| format!("{v:.1}")) {
+                                *h = v;
+                                changed = true;
+                            }
                         }
                     }
+                    // инстансы (узел 19, WP7): копии + разброс (высота по рельефу при сборке)
+                    y += 34.0;
+                    let (cur_cnt, cur_rad, cur_seed) = match &obj.instances {
+                        Some(i) => (i.count as f32, i.radius, i.seed),
+                        None => (
+                            1.0,
+                            60.0,
+                            ((self.sel_obj as u32).wrapping_mul(2_654_435_761).wrapping_add(17)) % 1_000_000,
+                        ),
+                    };
+                    let mut v = cur_cnt;
+                    let mut cnt2 = cur_cnt;
+                    if slider(ui, p, &f, x, y, w, "objcnt", tr(self.lang, "objcnt"), &mut v, 1.0, 24.0, 1.0, |v| format!("{v:.0}")) {
+                        cnt2 = v.round();
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = cur_rad;
+                    let mut rad2 = cur_rad;
+                    if slider(ui, p, &f, x, y, w, "objrad", tr(self.lang, "objrad"), &mut v, 0.0, 200.0, 60.0, |v| format!("{v:.0}")) {
+                        rad2 = v;
+                        changed = true;
+                    }
+                    if (cnt2.round() as u32) != cur_cnt.round() as u32 || (rad2 - cur_rad).abs() > 1e-4 {
+                        obj.instances = if cnt2.round() as u32 <= 1 {
+                            None
+                        } else {
+                            Some(InstancesSpec { count: cnt2.round() as u32, radius: rad2, seed: cur_seed })
+                        };
+                    }
+                }
                     EdTab::Mat => {
                         let cw = (w - 3.0 * 3.0) / 4.0;
                         let mut clicked: Option<usize> = None;
@@ -1760,6 +1959,16 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "addlight" => if ru { "+ СВЕТ" } else { "+ LIGHT" },
         "kindpoint" => if ru { "ТОЧЕЧНЫЙ" } else { "POINT" },
         "kindspot" => if ru { "ПРОЖЕКТОР" } else { "SPOT" },
+        "brushhint" => if ru { "ПКМ — КИСТЬ РЕЛЬЕФА · CTRL+ПКМ — ВНИЗ" } else { "RMB — TERRAIN BRUSH · CTRL+RMB — LOWER" },
+        "addcyl" => if ru { "+ ЦИЛ" } else { "+ CYL" },
+        "addtree" => if ru { "+ ЕЛЬ" } else { "+ FIR" },
+        "objr0" => if ru { "РАДИУС НИЗ" } else { "R BOTTOM" },
+        "objr1" => if ru { "РАДИУС ВЕРХ" } else { "R TOP" },
+        "objh" => if ru { "ВЫСОТА" } else { "HEIGHT" },
+        "objcnt" => if ru { "КОПИИ" } else { "COPIES" },
+        "objrad" => if ru { "РАЗБРОС" } else { "SCATTER" },
+        "kindcyl" => if ru { "ЦИЛИНДР" } else { "CYLINDER" },
+        "kindtree" => if ru { "ЕЛЬ" } else { "FIR" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },

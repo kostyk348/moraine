@@ -33,6 +33,7 @@ fn main() {
     let mut mode = String::from("compare");
     let mut objects_demo = false;
     let mut wp6_demo = false;
+    let mut wp7_demo = false;
     let mut tol = 2u8;
     let mut min_pass = 0.99f64;
 
@@ -69,6 +70,7 @@ fn main() {
             "--dry" => params.water = false,
             "--objects-demo" => objects_demo = true,
             "--wp6-demo" => { objects_demo = true; wp6_demo = true; }
+            "--wp7-demo" => wp7_demo = true,
             "--help" | "-h" => {
                 println!(
                     "moraine-gpu — GPU-бэкенд Moraine (wgpu compute)\n\
@@ -80,6 +82,7 @@ fn main() {
                      --terrain N --seed N --fog X --exposure X --dry\n\
                      --objects-demo           демо-объекты: бокс, золотой шар (reflect), стеклянный шар (opacity/ior), лавовый бокс (emission)\n\
                      --wp6-demo               + объекты, точечный свет, прожектор, мягкое солнце 0.9°, env-карта 64×32\n\
+                     --wp7-demo               цилиндр, конус, ель с инстансами, камни-инстансы, правки рельефа (raise+flatten)\n\
                      --tol N                  допуск на пиксель в 1/255 (2)\n\
                      --min-pass F             минимальная доля пикселей в допуске (0.99)\n\
                      \n\
@@ -100,7 +103,33 @@ fn main() {
         }
     };
     println!("moraine-gpu: адаптер {info}");
-    let scene = if objects_demo {
+    let scene = if wp7_demo {
+        use moraine::material::Material;
+        use moraine::scene::{Object, TerrainEdit};
+        let mut p7 = params.clone();
+        p7.terrain_edits = vec![
+            TerrainEdit::Raise { x: 470.0, z: 905.0, radius: 85.0, delta: 16.0 },
+            TerrainEdit::Flatten { x: 520.0, z: 880.0, radius: 60.0, target: 38.0, strength: 0.7 },
+        ];
+        let mut objs = p7.default_objects();
+        objs.push(Object::cylinder(
+            V3::new(455.0, 22.0, 878.0),
+            9.0,
+            6.0,
+            26.0,
+            Material::rock().with_albedo(V3::new(0.34, 0.31, 0.27)),
+        ));
+        objs.push(Object::cylinder(
+            V3::new(500.0, 26.0, 890.0),
+            0.5,
+            11.0,
+            30.0,
+            Material::boulder().with_albedo(V3::new(0.30, 0.28, 0.26)),
+        ));
+        objs.push(Object::tree(V3::new(444.0, 22.0, 896.0), 30.0).with_instances(5, 55.0, 11));
+        objs.push(Object::sphere(V3::new(548.0, 22.0, 884.0), 4.5, Material::boulder()).with_instances(10, 70.0, 5));
+        p7.build_with_objects(objs)
+    } else if objects_demo {
         use moraine::material::Material;
         use moraine::scene::Object;
         let mut objs = params.default_objects();
