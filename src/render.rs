@@ -49,13 +49,13 @@ enum Hit {
     Object(usize),
 }
 
-/// Главная точка входа рендера: возвращает RGB8 (w*h*3) и счётчики.
-pub fn render(scene: &Scene, cam: &Camera, cfg: &RenderConfig) -> (Vec<u8>, Totals) {
+/// Линейный HDR-рендер: w*h*3 f32 (exposure применён, тонмаппинга и гаммы НЕТ).
+pub fn render_linear(scene: &Scene, cam: &Camera, cfg: &RenderConfig) -> (Vec<f32>, Totals) {
     let w = cfg.w;
     let h = cfg.h;
     let threads = cfg.threads.max(1).min(h);
     let band = (h + threads - 1) / threads;
-    let mut img = vec![0u8; w * h * 3];
+    let mut img = vec![0f32; w * h * 3];
     let (tx, rx) = mpsc::channel::<Acc>();
 
     std::thread::scope(|s| {
@@ -84,11 +84,10 @@ pub fn render(scene: &Scene, cam: &Camera, cfg: &RenderConfig) -> (Vec<u8>, Tota
                             let r = cam.ray(u, v);
                             col = col + trace(scene, &r, 0, &mut acc, cfg);
                         }
-                        col = col * (1.0 / cfg.spp as f32);
-                        let px = tonemap(col * cfg.exposure);
-                        row[x * 3] = px[0];
-                        row[x * 3 + 1] = px[1];
-                        row[x * 3 + 2] = px[2];
+                        col = col * (1.0 / cfg.spp as f32) * cfg.exposure;
+                        row[x * 3] = col.x;
+                        row[x * 3 + 1] = col.y;
+                        row[x * 3 + 2] = col.z;
                     }
                 }
                 let _ = tx.send(acc);
@@ -105,6 +104,17 @@ pub fn render(scene: &Scene, cam: &Camera, cfg: &RenderConfig) -> (Vec<u8>, Tota
         totals.cells += a.cells;
     }
     (img, totals)
+}
+
+/// Главная точка входа рендера: возвращает RGB8 (ACES + гамма 2.2) и счётчики.
+pub fn render(scene: &Scene, cam: &Camera, cfg: &RenderConfig) -> (Vec<u8>, Totals) {
+    let (lin, totals) = render_linear(scene, cam, cfg);
+    let mut out = Vec::with_capacity(lin.len());
+    for px in lin.chunks_exact(3) {
+        let t = tonemap(V3::new(px[0], px[1], px[2]));
+        out.extend_from_slice(&t);
+    }
+    (out, totals)
 }
 
 fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig) -> V3 {
@@ -146,24 +156,65 @@ fn trace(scene: &Scene, ray: &Ray, depth: u32, acc: &mut Acc, cfg: &RenderConfig
     }
 }
 
-/// Занят ли путь к бесконечности по направлению d (тень). Считает и небо-независимые
-/// препятствия: террейн и объекты.
-fn occluded(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> bool {
-    acc.shadow += 1;
-    let r = Ray { o, d };
-    let mut tc = TerrainCounters::default();
-    let hit = scene.terrain.intersect(&r, 0.05, 1e5, &mut tc).is_some();
-    acc.blocks += tc.blocks;
-    acc.cells += tc.cells;
-    if hit {
-        return true;
+/// Преломление по Снеллиусу — та же формула, что WGSL `refract(e1, e2, eta)`:
+/// e2 — нормаль против луча; при полном внутреннем отражении возвращает нулевой вектор.
+#[inline]
+fn refract_wgsl(e1: V3, e2: V3, eta: f32) -> V3 {
+    let c = e2.dot(e1);
+    let k = 1.0 - eta * eta * (1.0 - c * c);
+    if k < 0.0 {
+        return V3::new(0.0, 0.0, 0.0);
     }
-    scene.objects.iter().any(|s| s.hit(&r, 0.05, 1e5).is_some())
+    e1 * eta - e2 * (eta * c + k.sqrt())
+}
+
+/// Видимость солнца по направлению d: 1 — открыто, 0 — блокировано.
+/// Непрозрачные объекты и рельеф блокируют полностью; прозрачный объект (opacity<1)
+/// пропускает долю (1−opacity) — цепочка до 4 прозрачных пересечений (CPU ≡ WGSL `sun_vis`).
+fn sun_visibility(scene: &Scene, o: V3, d: V3, acc: &mut Acc) -> f32 {
+    let mut vis = 1.0f32;
+    let mut origin = o;
+    for _ in 0..4 {
+        acc.shadow += 1;
+        let r = Ray { o: origin, d };
+        let mut tc = TerrainCounters::default();
+        let t_terr_opt = scene.terrain.intersect(&r, 0.05, 1e5, &mut tc);
+        acc.blocks += tc.blocks;
+        acc.cells += tc.cells;
+        let mut best = t_terr_opt.unwrap_or(f32::INFINITY);
+        let mut hit_obj: Option<usize> = None;
+        for (i, ob) in scene.objects.iter().enumerate() {
+            if let Some((t, _)) = ob.hit(&r, 0.05, best) {
+                best = t;
+                hit_obj = Some(i);
+            }
+        }
+        match hit_obj {
+            Some(i) => {
+                let op = scene.objects[i].material.opacity.clamp(0.0, 1.0);
+                if op >= 0.999 {
+                    return 0.0;
+                }
+                vis *= 1.0 - op;
+                if vis < 0.01 {
+                    return vis;
+                }
+                origin = origin + d * (best + 0.05);
+            }
+            None => {
+                if t_terr_opt.is_some() {
+                    return 0.0;
+                }
+                return vis;
+            }
+        }
+    }
+    vis
 }
 
 /// Общая модель освещения поверхностей (CPU ≡ WGSL `lit_surface`):
-/// прямое солнце (с тенью) + полусферический ambient, блик Блинна-Фонга при видимом солнце,
-/// самосвет. Туман не применяется — его добавляет вызывающий.
+/// возвращает (base, spec): base = albedo·(солнце·тень + ambient) + emission;
+/// spec = блик Блинна-Фонга при видимом солнце. Туман не применяется — его добавляет вызывающий.
 #[allow(clippy::too_many_arguments)]
 fn lit_surface(
     scene: &Scene,
@@ -175,12 +226,12 @@ fn lit_surface(
     gloss: f32,
     emission: V3,
     acc: &mut Acc,
-) -> V3 {
+) -> (V3, V3) {
     let sun = scene.sky.sun_dir;
     let ndl = n.dot(sun).max(0.0);
     let mut vis = 0.0f32;
-    if ndl > 0.0 && !occluded(scene, p + n * 0.05, sun, acc) {
-        vis = 1.0;
+    if ndl > 0.0 {
+        vis = sun_visibility(scene, p + n * 0.05, sun, acc);
     }
     let direct = scene.sky.sun_color * (scene.sky.sun_intensity * ndl * vis);
     let amb = scene.sky.hemisphere(n);
@@ -190,7 +241,7 @@ fn lit_surface(
     } else {
         0.0
     };
-    albedo.hadamard(direct + amb) + scene.sky.sun_color * sp + emission
+    (albedo.hadamard(direct + amb) + emission, scene.sky.sun_color * sp)
 }
 
 fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, depth: u32, acc: &mut Acc, cfg: &RenderConfig) -> V3 {
@@ -242,8 +293,8 @@ fn shade_terrain(scene: &Scene, ray: &Ray, t: f32, depth: u32, acc: &mut Acc, cf
     let emis = mg.emission.lerp(ms.emission, sand_w).lerp(mr.emission, rock_w).lerp(mn.emission, snow_w);
 
     let n = bump_normal_at(p, n0, bump, bscale);
-    let direct = lit_surface(scene, p, n, ray.d, albedo, spec, gloss, emis, acc);
-    let mut col = direct;
+    let (base, sp) = lit_surface(scene, p, n, ray.d, albedo, spec, gloss, emis, acc);
+    let mut col = base + sp;
     if refl > 1e-3 && depth < 2 {
         let rdir = ray.d.reflect(n);
         let r = trace(scene, &Ray { o: p + n * 0.05, d: rdir }, depth + 1, acc, cfg);
@@ -267,9 +318,27 @@ fn shade_object(
     let mat: &Material = &obj.material;
     let n = mat.bump_normal(p, n_geom);
     let albedo = mat.albedo_at(p);
-    let direct = lit_surface(scene, p, n, ray.d, albedo, mat.spec, mat.gloss, mat.emission, acc);
-    let mut col = direct;
-    if mat.reflect > 1e-3 && depth < 2 {
+    let (base, sp) = lit_surface(scene, p, n, ray.d, albedo, mat.spec, mat.gloss, mat.emission, acc);
+    let mut col = base + sp;
+    if mat.opacity < 0.999 && depth < 3 {
+        // стекло: base·opacity + блик + Френель·небо + преломлённый фон·(1−op)(1−F)
+        let op = mat.opacity.clamp(0.0, 1.0);
+        let ior = mat.ior.clamp(1.0, 3.0);
+        let entering = ray.d.dot(n) < 0.0;
+        let nli = if entering { n } else { -n };
+        let eta = if entering { 1.0 / ior } else { ior };
+        let mut d2 = refract_wgsl(ray.d, nli, eta);
+        if d2.len() < 0.5 {
+            d2 = ray.d.reflect(nli); // полное внутреннее отражение
+        }
+        let off = if entering { -n * 0.05 } else { n * 0.05 };
+        let behind = trace(scene, &Ray { o: p + off, d: d2.norm() }, depth + 1, acc, cfg);
+        let cos_i = ray.d.dot(n).abs().clamp(0.0, 1.0);
+        let f0 = ((ior - 1.0) / (ior + 1.0)).powi(2);
+        let fres = f0 + (1.0 - f0) * (1.0 - cos_i).powi(5);
+        let sky_r = scene.sky.radiance(ray.d.reflect(n));
+        col = base * op + sp + sky_r * (fres * (1.0 - op)) + behind * ((1.0 - op) * (1.0 - fres));
+    } else if mat.reflect > 1e-3 && depth < 2 {
         let rdir = ray.d.reflect(n);
         let r = trace(scene, &Ray { o: p + n * 0.05, d: rdir }, depth + 1, acc, cfg);
         col = col.lerp(r, mat.reflect.min(1.0));

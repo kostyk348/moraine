@@ -368,6 +368,8 @@ struct Mat {
     spec: f32,
     gloss: f32,
     reflect: f32,
+    opacity: f32,
+    ior: f32,
     emission: vec3<f32>,
 };
 
@@ -376,7 +378,7 @@ fn mat_at(idx: i32) -> Mat {
     let b = g_mats[idx * 4 + 1];
     let c = g_mats[idx * 4 + 2];
     let d = g_mats[idx * 4 + 3];
-    return Mat(a.xyz, a.w, b.x, b.y, b.z, b.w, c.x, c.y, d.xyz);
+    return Mat(a.xyz, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.xyz);
 }
 
 fn mat_albedo(base: vec3<f32>, ns: f32, na: f32, p: vec3<f32>) -> vec3<f32> {
@@ -564,16 +566,42 @@ fn hemisphere(n: vec3<f32>) -> vec3<f32> {
     return top * U.sun_color.w;
 }
 
-fn occluded(o: vec3<f32>, d: vec3<f32>) -> bool {
-    if (terrain_intersect(o, d, 0.05, 1e5) >= 0.0) {
-        return true;
-    }
-    for (var i = 0; i < object_count(); i++) {
-        if (object_hit(i, o, d, 0.05, 1e5).ok) {
-            return true;
+// Видимость солнца с учётом прозрачности: непрозрачное/рельеф → 0, стекло пропускает (1-opacity).
+fn sun_vis(o: vec3<f32>, d: vec3<f32>) -> f32 {
+    var vis = 1.0;
+    var origin = o;
+    for (var k = 0; k < 4; k++) {
+        let tt = terrain_intersect(origin, d, 0.05, 1e5);
+        var best = INF;
+        if (tt >= 0.0) {
+            best = tt;
         }
+        var idx = -1;
+        for (var i = 0; i < object_count(); i++) {
+            let oh = object_hit(i, origin, d, 0.05, best);
+            if (oh.ok) {
+                best = oh.t;
+                idx = i;
+            }
+        }
+        if (idx < 0) {
+            if (tt >= 0.0) {
+                return 0.0;
+            }
+            return vis;
+        }
+        let mi = i32(g_objs[idx * 3 + 2].z);
+        let op = clamp(mat_at(mi).opacity, 0.0, 1.0);
+        if (op >= 0.999) {
+            return 0.0;
+        }
+        vis = vis * (1.0 - op);
+        if (vis < 0.01) {
+            return vis;
+        }
+        origin = origin + d * (best + 0.05);
     }
-    return false;
+    return vis;
 }
 
 fn water_y() -> f32 {
@@ -591,18 +619,26 @@ fn has_water() -> bool {
 // ───────────────────────────── шейдинг поверхностей ─────────────────────────────
 
 struct Surf {
-    direct: vec3<f32>,
+    base: vec3<f32>,
+    spec: vec3<f32>,
     refl: f32,
     rdir: vec3<f32>,
     n: vec3<f32>,
+    opacity: f32,
+    ior: f32,
 };
 
-fn lit_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, albedo: vec3<f32>, spec: f32, gloss: f32, emission: vec3<f32>) -> vec3<f32> {
+struct Lit {
+    base: vec3<f32>,
+    spec: vec3<f32>,
+};
+
+fn lit_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, albedo: vec3<f32>, spec: f32, gloss: f32, emission: vec3<f32>) -> Lit {
     let sun = U.sun.xyz;
     let ndl = max(dot(n, sun), 0.0);
     var vis = 0.0;
-    if (ndl > 0.0 && !occluded(p + n * 0.05, sun)) {
-        vis = 1.0;
+    if (ndl > 0.0) {
+        vis = sun_vis(p + n * 0.05, sun);
     }
     let direct = U.sun_color.rgb * (U.sun.w * ndl * vis);
     let amb = hemisphere(n);
@@ -611,7 +647,7 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, albedo: vec3<f32>, spe
     if (spec > 0.0 && vis > 0.0) {
         sp = pow(max(dot(n, hv), 0.0), clamp(gloss, 1.0, 512.0)) * spec * U.sun.w * 0.25;
     }
-    return albedo * (direct + amb) + U.sun_color.rgb * sp + emission;
+    return Lit(albedo * (direct + amb) + emission, U.sun_color.rgb * sp);
 }
 
 fn shade_terrain(p: vec3<f32>, rd: vec3<f32>) -> Surf {
@@ -654,16 +690,16 @@ fn shade_terrain(p: vec3<f32>, rd: vec3<f32>) -> Surf {
     let refl = mix(mix(mix(mg.reflect, ms.reflect, sand_w), mr.reflect, rock_w), mn.reflect, snow_w);
     let emis = mix(mix(mix(mg.emission, ms.emission, sand_w), mr.emission, rock_w), mn.emission, snow_w);
     let n = bump_n(p, n0, bump, bscale);
-    let direct = lit_surface(p, n, rd, albedo, spec, gloss, emis);
-    return Surf(direct, refl, reflect(rd, n), n);
+    let l = lit_surface(p, n, rd, albedo, spec, gloss, emis);
+    return Surf(l.base, l.spec, refl, reflect(rd, n), n, 1.0, 1.5);
 }
 
 fn shade_object(i: i32, p: vec3<f32>, n_geom: vec3<f32>, rd: vec3<f32>) -> Surf {
     let m = mat_at(i32(g_objs[i * 3 + 2].z));
     let n = bump_n(p, n_geom, m.bump, m.bump_scale);
     let albedo = mat_albedo(m.albedo, m.noise_scale, m.noise_amt, p);
-    let direct = lit_surface(p, n, rd, albedo, m.spec, m.gloss, m.emission);
-    return Surf(direct, m.reflect, reflect(rd, n), n);
+    let l = lit_surface(p, n, rd, albedo, m.spec, m.gloss, m.emission);
+    return Surf(l.base, l.spec, m.reflect, reflect(rd, n), n, m.opacity, m.ior);
 }
 
 fn ripple_h(x: f32, z: f32) -> f32 {
@@ -785,11 +821,37 @@ fn trace_all(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
         } else {
             sf = shade_object(h.sidx, p, h.n, d);
         }
+        // стекло: base·opacity + блик + Френель·небо + преломлённый фон·(1−op)(1−F)
+        if (sf.opacity < 0.999 && depth < 3u) {
+            let op = clamp(sf.opacity, 0.0, 1.0);
+            let iorv = clamp(sf.ior, 1.0, 3.0);
+            let entering = dot(d, sf.n) < 0.0;
+            let nli = select(-sf.n, sf.n, entering);
+            let eta = select(iorv, 1.0 / iorv, entering);
+            var d2 = refract(d, nli, eta);
+            if (length(d2) < 0.5) {
+                d2 = reflect(d, nli);
+            }
+            let off = select(sf.n * 0.05, -sf.n * 0.05, entering);
+            let cos_i = clamp(abs(dot(d, sf.n)), 0.0, 1.0);
+            let f0 = ((iorv - 1.0) / (iorv + 1.0)) * ((iorv - 1.0) / (iorv + 1.0));
+            let fres = f0 + (1.0 - f0) * pow(1.0 - cos_i, 5.0);
+            let sky_r = sky_radiance(reflect(d, sf.n));
+            let surf = sf.base * op + sf.spec + sky_r * (fres * (1.0 - op));
+            let layer_a = surf * (1.0 - ft.tf) + ft.fc * ft.tf;
+            a = a + b * layer_a;
+            b = b * (1.0 - op) * (1.0 - fres) * (1.0 - ft.tf);
+            o = p + off;
+            d = normalize(d2);
+            depth = depth + 1u;
+            continue;
+        }
+        let direct = sf.base + sf.spec;
         var r_eff = 0.0;
         if (depth < 2u && sf.refl > 1e-3) {
             r_eff = clamp(sf.refl, 0.0, 1.0);
         }
-        let layer_a = sf.direct * (1.0 - r_eff) * (1.0 - ft.tf) + ft.fc * ft.tf;
+        let layer_a = direct * (1.0 - r_eff) * (1.0 - ft.tf) + ft.fc * ft.tf;
         a = a + b * layer_a;
         b = b * r_eff * (1.0 - ft.tf);
         if (r_eff <= 1e-4) {

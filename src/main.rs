@@ -15,10 +15,10 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.5.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.6.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
-           --out PATH         выходной файл: .png (по умолчанию frame.png) или .ppm\n\
+           --out PATH         выходной файл: .png (frame.png), .ppm, .exr (HALF) или .pfm (f32) — HDR линейный (CPU)\n\
            --w N --h N        разрешение кадра (640x360)\n\
            --spp N            семплов на пиксель (8)\n\
            --scene PATH       загрузить сцену *.moraine.json (формат v1: камера, небо, рельеф, валуны)\n\
@@ -205,27 +205,54 @@ fn main() {
         n = doc.params.terrain_n
     );
 
+    let low = out.to_ascii_lowercase();
+    let is_exr = low.ends_with(".exr");
+    let is_pfm = low.ends_with(".pfm");
+    let want_hdr = is_exr || is_pfm;
+    if want_hdr && be.name() != "CPU" {
+        eprintln!("moraine: .exr/.pfm — только CPU-бэкенд (--backend cpu)");
+        std::process::exit(2);
+    }
+
     let t1 = Instant::now();
-    let (rgb, tot) = match be.render(&scene, &cam, &cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("moraine: рендер не выполнен: {e}");
-            std::process::exit(1);
+    let mut rgb8: Vec<u8> = Vec::new();
+    let mut lin: Vec<f32> = Vec::new();
+    let tot = if want_hdr {
+        let (l, tot) = moraine::render::render_linear(&scene, &cam, &cfg);
+        lin = l;
+        tot
+    } else {
+        match be.render(&scene, &cam, &cfg) {
+            Ok((v, tot)) => {
+                rgb8 = v;
+                tot
+            }
+            Err(e) => {
+                eprintln!("moraine: рендер не выполнен: {e}");
+                std::process::exit(1);
+            }
         }
     };
     let render_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let res = if out.to_ascii_lowercase().ends_with(".ppm") {
-        image::write_ppm(&out, w, h, &rgb)
+    let res = if is_exr {
+        moraine::hdr::write_exr(&out, w, h, &lin)
+    } else if is_pfm {
+        moraine::hdr::write_pfm(&out, w, h, &lin)
+    } else if low.ends_with(".ppm") {
+        image::write_ppm(&out, w, h, &rgb8).map_err(|e| e.to_string())
     } else {
-        image::write_png(&out, w, h, &rgb)
+        image::write_png(&out, w, h, &rgb8).map_err(|e| e.to_string())
     };
     if let Err(e) = res {
         eprintln!("ошибка записи {out}: {e}");
         std::process::exit(1);
     }
     let write_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    if want_hdr {
+        println!("moraine: HDR линейный буфер (exposure применён, без тонмаппинга): {} f32 на канал", w * h * 3);
+    }
 
     let all_rays = tot.rays + tot.shadow_rays;
     let rays_per_px = all_rays as f64 / (w as f64 * h as f64);

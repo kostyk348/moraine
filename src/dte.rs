@@ -25,6 +25,17 @@ pub enum MixMode {
     Diff,
     Max,
     Min,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Dodge,
+    Burn,
+    Exclusion,
+    Subtract,
+    Divide,
+    Average,
+    Negate,
+    Reflect,
 }
 
 impl MixMode {
@@ -37,6 +48,17 @@ impl MixMode {
             MixMode::Diff => "diff",
             MixMode::Max => "max",
             MixMode::Min => "min",
+            MixMode::Overlay => "overlay",
+            MixMode::SoftLight => "softlight",
+            MixMode::HardLight => "hardlight",
+            MixMode::Dodge => "dodge",
+            MixMode::Burn => "burn",
+            MixMode::Exclusion => "exclusion",
+            MixMode::Subtract => "subtract",
+            MixMode::Divide => "divide",
+            MixMode::Average => "average",
+            MixMode::Negate => "negate",
+            MixMode::Reflect => "reflect",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -48,6 +70,17 @@ impl MixMode {
             "diff" => MixMode::Diff,
             "max" => MixMode::Max,
             "min" => MixMode::Min,
+            "overlay" => MixMode::Overlay,
+            "softlight" => MixMode::SoftLight,
+            "hardlight" => MixMode::HardLight,
+            "dodge" => MixMode::Dodge,
+            "burn" => MixMode::Burn,
+            "exclusion" => MixMode::Exclusion,
+            "subtract" => MixMode::Subtract,
+            "divide" => MixMode::Divide,
+            "average" => MixMode::Average,
+            "negate" => MixMode::Negate,
+            "reflect" => MixMode::Reflect,
             _ => return None,
         })
     }
@@ -148,6 +181,27 @@ impl DteGraph {
                     MixMode::Diff => (x - y).abs(),
                     MixMode::Max => x.max(y),
                     MixMode::Min => x.min(y),
+                    MixMode::Overlay => {
+                        if x < 0.5 { 2.0 * x * y } else { 1.0 - 2.0 * (1.0 - x) * (1.0 - y) }
+                    }
+                    MixMode::SoftLight => (x + (2.0 * y - 1.0) * x * (1.0 - x)).clamp(0.0, 1.0),
+                    MixMode::HardLight => {
+                        if y < 0.5 { 2.0 * x * y } else { 1.0 - 2.0 * (1.0 - x) * (1.0 - y) }
+                    }
+                    MixMode::Dodge => {
+                        if y >= 0.999 { 1.0 } else { (x / (1.0 - y)).min(1.0) }
+                    }
+                    MixMode::Burn => {
+                        if y <= 0.001 { 0.0 } else { (1.0 - (1.0 - x) / y).max(0.0) }
+                    }
+                    MixMode::Exclusion => x + y - 2.0 * x * y,
+                    MixMode::Subtract => (x - y).max(0.0),
+                    MixMode::Divide => (x / y.max(1e-4)).min(1.0),
+                    MixMode::Average => 0.5 * (x + y),
+                    MixMode::Negate => 1.0 - x,
+                    MixMode::Reflect => {
+                        if y >= 0.999 { 1.0 } else { (x * x / (1.0 - y)).min(1.0) }
+                    }
                 };
                 x + (m - x) * amount.clamp(0.0, 1.0)
             }
@@ -213,6 +267,67 @@ mod tests {
         assert!(DteGraph::new(ok_nodes, 0).is_ok());
         // TOO many
         assert!(DteGraph::new(vec![NodeKind::Const { v: 0.5 }; MAX_NODES + 1], 0).is_err());
+    }
+
+    #[test]
+    fn mix_mode_names_roundtrip_all_18() {
+        let all = [
+            MixMode::Mix, MixMode::Mul, MixMode::Add, MixMode::Screen, MixMode::Diff, MixMode::Max,
+            MixMode::Min, MixMode::Overlay, MixMode::SoftLight, MixMode::HardLight, MixMode::Dodge,
+            MixMode::Burn, MixMode::Exclusion, MixMode::Subtract, MixMode::Divide, MixMode::Average,
+            MixMode::Negate, MixMode::Reflect,
+        ];
+        assert_eq!(all.len(), 18);
+        for m in all {
+            assert_eq!(MixMode::parse(m.name()), Some(m), "имя режима {m:?}");
+        }
+    }
+
+    #[test]
+    fn new_eleven_modes_exact_and_bounded() {
+        let c = |v: f32| NodeKind::Const { v };
+        // x = 0.5, y = 0.25, amount = 1
+        let cases = [
+            (MixMode::Overlay, 0.25f32),
+            (MixMode::SoftLight, 0.375),
+            (MixMode::HardLight, 0.25),
+            (MixMode::Dodge, 2.0f32 / 3.0),
+            (MixMode::Burn, 0.0),
+            (MixMode::Exclusion, 0.5),
+            (MixMode::Subtract, 0.25),
+            (MixMode::Divide, 1.0),
+            (MixMode::Average, 0.375),
+            (MixMode::Negate, 0.5),
+            (MixMode::Reflect, 1.0f32 / 3.0),
+        ];
+        for (mode, want) in cases {
+            let g = DteGraph::new(
+                vec![c(0.5), c(0.25), NodeKind::Blend { a: 0, b: 1, mode, amount: 1.0 }],
+                2,
+            )
+            .unwrap();
+            let got = g.eval(2, 0.3, 0.7);
+            assert!((got - want).abs() < 1e-5, "{mode:?}: got {got}, want {want}");
+        }
+        // границы [0,1] на сетке крайних значений
+        let new_modes = [
+            MixMode::Overlay, MixMode::SoftLight, MixMode::HardLight, MixMode::Dodge,
+            MixMode::Burn, MixMode::Exclusion, MixMode::Subtract, MixMode::Divide,
+            MixMode::Average, MixMode::Negate, MixMode::Reflect,
+        ];
+        for mode in new_modes {
+            for x in [0.0f32, 0.3, 0.5, 1.0] {
+                for y in [0.0f32, 0.4, 0.99, 1.0] {
+                    let g = DteGraph::new(
+                        vec![c(x), c(y), NodeKind::Blend { a: 0, b: 1, mode, amount: 1.0 }],
+                        2,
+                    )
+                    .unwrap();
+                    let v = g.eval(2, 0.1, 0.2);
+                    assert!(v.is_finite() && (0.0..=1.0).contains(&v), "{mode:?} x={x} y={y} → {v}");
+                }
+            }
+        }
     }
 
     #[test]

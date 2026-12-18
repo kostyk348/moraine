@@ -209,7 +209,7 @@ impl WgpuBackend {
         for m in &scene.materials {
             mats.extend_from_slice(&[m.albedo.x, m.albedo.y, m.albedo.z, m.noise_scale]);
             mats.extend_from_slice(&[m.noise_amt, m.bump, m.bump_scale, m.spec]);
-            mats.extend_from_slice(&[m.gloss, m.reflect, 0.0, 0.0]);
+            mats.extend_from_slice(&[m.gloss, m.reflect, m.opacity, m.ior]);
             mats.extend_from_slice(&[m.emission.x, m.emission.y, m.emission.z, 0.0]);
         }
         if mats.is_empty() {

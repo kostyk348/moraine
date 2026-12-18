@@ -339,10 +339,10 @@ impl SceneDoc {
 
 fn mat_json(m: &Material) -> String {
     format!(
-        "{{\"albedo\": [{}, {}, {}], \"noise_scale\": {}, \"noise_amt\": {}, \"bump\": {}, \"bump_scale\": {}, \"spec\": {}, \"gloss\": {}, \"reflect\": {}, \"emission\": [{}, {}, {}]}}",
+        "{{\"albedo\": [{}, {}, {}], \"noise_scale\": {}, \"noise_amt\": {}, \"bump\": {}, \"bump_scale\": {}, \"spec\": {}, \"gloss\": {}, \"reflect\": {}, \"emission\": [{}, {}, {}], \"opacity\": {}, \"ior\": {}}}",
         m.albedo.x, m.albedo.y, m.albedo.z,
         m.noise_scale, m.noise_amt, m.bump, m.bump_scale, m.spec, m.gloss, m.reflect,
-        m.emission.x, m.emission.y, m.emission.z
+        m.emission.x, m.emission.y, m.emission.z, m.opacity, m.ior
     )
 }
 
@@ -350,7 +350,7 @@ fn parse_material(j: &J, ctx: &str) -> Result<Material, String> {
     let o = as_obj(j, ctx)?;
     check_keys(
         o,
-        &["albedo", "noise_scale", "noise_amt", "bump", "bump_scale", "spec", "gloss", "reflect", "emission"],
+        &["albedo", "noise_scale", "noise_amt", "bump", "bump_scale", "spec", "gloss", "reflect", "emission", "opacity", "ior"],
         ctx,
     )?;
     let mut m = Material::default();
@@ -368,6 +368,8 @@ fn parse_material(j: &J, ctx: &str) -> Result<Material, String> {
     m.spec = opt_num(o, "spec", m.spec, ctx)?;
     m.gloss = opt_num(o, "gloss", m.gloss, ctx)?;
     m.reflect = opt_num(o, "reflect", m.reflect, ctx)?;
+    m.opacity = opt_num(o, "opacity", m.opacity, ctx)?;
+    m.ior = opt_num(o, "ior", m.ior, ctx)?;
     if get(o, "emission").is_some() {
         let e = want_vec3(o, "emission", ctx)?;
         if e.iter().any(|v| !(*v >= 0.0 && *v <= 16.0 && v.is_finite())) {
@@ -395,6 +397,12 @@ fn parse_material(j: &J, ctx: &str) -> Result<Material, String> {
     }
     if !(0.0..=1.0).contains(&m.reflect) {
         return Err(format!("{ctx}.reflect: нужно 0..1"));
+    }
+    if !(0.0..=1.0).contains(&m.opacity) {
+        return Err(format!("{ctx}.opacity: нужно 0..1"));
+    }
+    if !(1.0..=3.0).contains(&m.ior) {
+        return Err(format!("{ctx}.ior: нужно 1..3"));
     }
     Ok(m)
 }
@@ -860,6 +868,22 @@ mod tests {
     }
 
     #[test]
+    fn glass_object_roundtrip() {
+        let json = r#"{"version": 2, "objects": [{"kind": "sphere", "center": [500, 28, 900], "r": 12,
+            "material": {"albedo": [0.86, 0.93, 0.96], "spec": 0.9, "gloss": 220, "opacity": 0.12, "ior": 1.5}}]}"#;
+        let doc = SceneDoc::from_json(json).expect("стекло должно читаться");
+        let m = doc.objects[0].material;
+        assert_eq!(m.opacity, 0.12);
+        assert_eq!(m.ior, 1.5);
+        assert_eq!(m.reflect, 0.0);
+        let back = SceneDoc::from_json(&doc.to_json()).unwrap();
+        assert_eq!(doc, back);
+        let d2 = SceneDoc::from_json(r#"{"version": 2, "objects": [{"kind": "sphere", "center": [1,2,3], "r": 1, "material": {"albedo": [0.5,0.5,0.5]}}]}"#).unwrap();
+        assert_eq!(d2.objects[0].material.opacity, 1.0);
+        assert_eq!(d2.objects[0].material.ior, 1.5);
+    }
+
+    #[test]
     fn v1_boulders_still_parse() {
         let json = r#"{
           "version": 1, "name": "old",
@@ -909,6 +933,8 @@ mod tests {
             ("{\"version\": 2, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {\"grass\": {\"noise_amt\": 5}}}}", "noise_amt"),
             ("{\"version\": 2, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {\"snow_line\": [0.9, 0.5]}}}", "snow_line"),
             ("{\"version\": 1, \"terrain\": {\"seed\": 7, \"n\": 64, \"materials\": {}}}", "версии 2"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 1, \"material\": {\"opacity\": 2}}]}", "opacity"),
+            ("{\"version\": 2, \"objects\": [{\"kind\": \"sphere\", \"center\": [1,2,3], \"r\": 1, \"material\": {\"ior\": 0.5}}]}", "ior"),
         ];
         for (json, needle) in cases {
             let e = SceneDoc::from_json(json).expect_err(&format!("должно быть ошибкой: {json}"));

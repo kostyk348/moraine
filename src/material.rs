@@ -35,6 +35,10 @@ pub struct Material {
     pub reflect: f32,
     /// Самосвет (линейный).
     pub emission: V3,
+    /// Непрозрачность: 1 — обычная поверхность; <1 — пропускает (стекло), доля поверхности = opacity.
+    pub opacity: f32,
+    /// Показатель преломления (1..3) для прозрачных материалов.
+    pub ior: f32,
 }
 
 impl Default for Material {
@@ -50,6 +54,8 @@ impl Default for Material {
             gloss: 48.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 }
@@ -110,6 +116,8 @@ impl Material {
             gloss: 48.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 
@@ -151,6 +159,8 @@ impl Material {
             gloss: 24.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 
@@ -166,6 +176,8 @@ impl Material {
             gloss: 16.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 
@@ -181,6 +193,8 @@ impl Material {
             gloss: 32.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 
@@ -196,6 +210,25 @@ impl Material {
             gloss: 64.0,
             reflect: 0.05,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
+        }
+    }
+
+    /// Стекло: почти невидимое, сильный блик, преломление ior 1.5.
+    pub fn glass() -> Self {
+        Material {
+            albedo: V3::new(0.86, 0.93, 0.96),
+            noise_scale: 0.0,
+            noise_amt: 0.0,
+            bump: 0.0,
+            bump_scale: 0.1,
+            spec: 0.90,
+            gloss: 220.0,
+            reflect: 0.0,
+            emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 0.12,
+            ior: 1.5,
         }
     }
 
@@ -211,6 +244,8 @@ impl Material {
             gloss: 24.0,
             reflect: 0.0,
             emission: V3::new(0.0, 0.0, 0.0),
+            opacity: 1.0,
+            ior: 1.5,
         }
     }
 }
@@ -292,6 +327,15 @@ mod tests {
         assert_eq!(flat.bump_normal(p, up), up);
         // CPU совпадает с bump_normal_at
         assert_eq!(bump_normal_at(p, up, m.bump, m.bump_scale), n);
+    }
+
+    #[test]
+    fn glass_material_defaults_and_opacity() {
+        let g = Material::glass();
+        assert!(g.opacity < 0.2 && g.ior == 1.5 && g.spec > 0.5);
+        assert_eq!(Material::default().opacity, 1.0);
+        assert_eq!(Material::rock().ior, 1.5);
+        assert_eq!(Material::default().ior, 1.5);
     }
 
     #[test]

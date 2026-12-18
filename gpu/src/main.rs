@@ -76,7 +76,7 @@ fn main() {
                      --w N --h N              разрешение (640x360)\n\
                      --spp N                  сэмплов на пиксель (8)\n\
                      --terrain N --seed N --fog X --exposure X --dry\n\
-                     --objects-demo           демо-объекты: бокс, золотой шар (reflect), лавовый бокс (emission)\n\
+                     --objects-demo           демо-объекты: бокс, золотой шар (reflect), стеклянный шар (opacity/ior), лавовый бокс (emission)\n\
                      --tol N                  допуск на пиксель в 1/255 (2)\n\
                      --min-pass F             минимальная доля пикселей в допуске (0.99)\n\
                      \n\
@@ -115,6 +115,8 @@ fn main() {
                 gloss: 24.0,
                 reflect: 0.0,
                 emission: V3::new(0.0, 0.0, 0.0),
+                opacity: 1.0,
+                ior: 1.5,
             },
         ));
         objs.push(Object::sphere(
@@ -130,6 +132,25 @@ fn main() {
                 gloss: 96.0,
                 reflect: 0.55,
                 emission: V3::new(0.0, 0.0, 0.0),
+                opacity: 1.0,
+                ior: 1.5,
+            },
+        ));
+        objs.push(Object::sphere(
+            V3::new(462.0, 29.0, 886.0),
+            12.0,
+            Material {
+                albedo: V3::new(0.86, 0.93, 0.96),
+                noise_scale: 0.0,
+                noise_amt: 0.0,
+                bump: 0.0,
+                bump_scale: 0.1,
+                spec: 0.90,
+                gloss: 220.0,
+                reflect: 0.0,
+                emission: V3::new(0.0, 0.0, 0.0),
+                opacity: 0.12,
+                ior: 1.5,
             },
         ));
         objs.push(Object::boxx(
@@ -146,6 +167,8 @@ fn main() {
                 gloss: 16.0,
                 reflect: 0.0,
                 emission: V3::new(1.4, 0.25, 0.04),
+                opacity: 1.0,
+                ior: 1.5,
             },
         ));
         params.build_with_objects(objs)

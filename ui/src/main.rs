@@ -172,6 +172,7 @@ const PRESETS: [Preset; 4] = [
 enum EdTab {
     Shape,
     Mat,
+    Opt,
 }
 
 struct MatPreset {
@@ -190,6 +191,8 @@ fn mp_stone() -> Material {
         gloss: 24.0,
         reflect: 0.0,
         emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
     }
 }
 fn mp_sand() -> Material {
@@ -203,6 +206,8 @@ fn mp_sand() -> Material {
         gloss: 16.0,
         reflect: 0.0,
         emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
     }
 }
 fn mp_moss() -> Material {
@@ -216,6 +221,8 @@ fn mp_moss() -> Material {
         gloss: 16.0,
         reflect: 0.0,
         emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
     }
 }
 fn mp_snow() -> Material {
@@ -229,6 +236,8 @@ fn mp_snow() -> Material {
         gloss: 64.0,
         reflect: 0.04,
         emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
     }
 }
 fn mp_gold() -> Material {
@@ -242,6 +251,23 @@ fn mp_gold() -> Material {
         gloss: 96.0,
         reflect: 0.55,
         emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 1.0,
+        ior: 1.5,
+    }
+}
+fn mp_glass() -> Material {
+    Material {
+        albedo: V3::new(0.86, 0.93, 0.96),
+        noise_scale: 0.0,
+        noise_amt: 0.0,
+        bump: 0.0,
+        bump_scale: 0.1,
+        spec: 0.90,
+        gloss: 220.0,
+        reflect: 0.0,
+        emission: V3::new(0.0, 0.0, 0.0),
+        opacity: 0.12,
+        ior: 1.5,
     }
 }
 fn mp_lava() -> Material {
@@ -255,15 +281,18 @@ fn mp_lava() -> Material {
         gloss: 16.0,
         reflect: 0.0,
         emission: V3::new(1.4, 0.25, 0.04),
+        opacity: 1.0,
+        ior: 1.5,
     }
 }
 
-const MAT_PRESETS: [MatPreset; 6] = [
+const MAT_PRESETS: [MatPreset; 7] = [
     MatPreset { key: "stone", make: mp_stone },
     MatPreset { key: "sand", make: mp_sand },
     MatPreset { key: "moss", make: mp_moss },
     MatPreset { key: "snow", make: mp_snow },
     MatPreset { key: "gold", make: mp_gold },
+    MatPreset { key: "glass", make: mp_glass },
     MatPreset { key: "lava", make: mp_lava },
 ];
 
@@ -939,14 +968,18 @@ impl MoraineApp {
         }
         y += 28.0;
 
-        let tw = (w - 4.0) / 2.0;
+        let tw = (w - 8.0) / 3.0;
         let t1 = Rect::from_min_size(pos2(x, y), vec2(tw, 20.0));
         let t2 = Rect::from_min_size(pos2(x + tw + 4.0, y), vec2(tw, 20.0));
+        let t3 = Rect::from_min_size(pos2(x + 2.0 * (tw + 4.0), y), vec2(tw, 20.0));
         if seg(ui, p, &f, t1, tr(self.lang, "tabshape"), self.tab == EdTab::Shape) {
             self.tab = EdTab::Shape;
         }
         if seg(ui, p, &f, t2, tr(self.lang, "tabmat"), self.tab == EdTab::Mat) {
             self.tab = EdTab::Mat;
+        }
+        if seg(ui, p, &f, t3, tr(self.lang, "tabopt"), self.tab == EdTab::Opt) {
+            self.tab = EdTab::Opt;
         }
         y += 26.0;
 
@@ -1007,10 +1040,12 @@ impl MoraineApp {
                     }
                 }
                 EdTab::Mat => {
-                    let cw = (w - 3.0 * 5.0) / 6.0;
+                    let cw = (w - 3.0 * 3.0) / 4.0;
                     let mut clicked: Option<usize> = None;
                     for (i, pr) in MAT_PRESETS.iter().enumerate() {
-                        let rr = Rect::from_min_size(pos2(x + i as f32 * (cw + 3.0), y), vec2(cw, 18.0));
+                        let cx = x + (i % 4) as f32 * (cw + 3.0);
+                        let cy = y + (i / 4) as f32 * 21.0;
+                        let rr = Rect::from_min_size(pos2(cx, cy), vec2(cw, 18.0));
                         if chip(ui, p, &f, rr, pr.key, tr(self.lang, pr.key), false) {
                             clicked = Some(i);
                         }
@@ -1019,7 +1054,7 @@ impl MoraineApp {
                         obj.material = (MAT_PRESETS[i].make)();
                         changed = true;
                     }
-                    y += 24.0;
+                    y += 2.0 * 21.0 + 2.0;
                     let m = &mut obj.material;
                     let mut v = m.albedo.x;
                     if slider(ui, p, &f, x, y, w, "malbr", tr(self.lang, "malbr"), &mut v, 0.0, 1.0, 0.30, |v| format!("{v:.2}")) {
@@ -1066,6 +1101,38 @@ impl MoraineApp {
                     let mut v = m.reflect;
                     if slider(ui, p, &f, x, y, w, "mrefl", tr(self.lang, "mrefl"), &mut v, 0.0, 1.0, 0.0, |v| format!("{v:.2}")) {
                         m.reflect = v;
+                        changed = true;
+                    }
+                }
+                EdTab::Opt => {
+                    let m = &mut obj.material;
+                    let mut v = m.opacity;
+                    if slider(ui, p, &f, x, y, w, "mopac", tr(self.lang, "mopac"), &mut v, 0.0, 1.0, 1.0, |v| format!("{v:.2}")) {
+                        m.opacity = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.ior;
+                    if slider(ui, p, &f, x, y, w, "mior", tr(self.lang, "mior"), &mut v, 1.0, 2.5, 1.5, |v| format!("{v:.2}")) {
+                        m.ior = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.emission.x;
+                    if slider(ui, p, &f, x, y, w, "memr", tr(self.lang, "memr"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                        m.emission.x = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.emission.y;
+                    if slider(ui, p, &f, x, y, w, "memg", tr(self.lang, "memg"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                        m.emission.y = v;
+                        changed = true;
+                    }
+                    y += 34.0;
+                    let mut v = m.emission.z;
+                    if slider(ui, p, &f, x, y, w, "memb", tr(self.lang, "memb"), &mut v, 0.0, 4.0, 0.0, |v| format!("{v:.2}")) {
+                        m.emission.z = v;
                         changed = true;
                     }
                 }
@@ -1553,6 +1620,13 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "mspec" => if ru { "БЛИК" } else { "SPECULAR" },
         "mgloss" => if ru { "ГЛЯНЕЦ" } else { "GLOSS" },
         "mrefl" => if ru { "ОТРАЖЕНИЕ" } else { "REFLECT" },
+        "tabopt" => if ru { "ОПТИКА" } else { "OPTICS" },
+        "mopac" => if ru { "ОПАКОВОСТЬ" } else { "OPACITY" },
+        "mior" => if ru { "ПРЕЛОМЛЕНИЕ IOR" } else { "IOR" },
+        "memr" => if ru { "ЭМИССИЯ R" } else { "EMISSION R" },
+        "memg" => if ru { "ЭМИССИЯ G" } else { "EMISSION G" },
+        "memb" => if ru { "ЭМИССИЯ B" } else { "EMISSION B" },
+        "glass" => if ru { "СТЕКЛО" } else { "GLASS" },
         "stone" => if ru { "КАМЕНЬ" } else { "STONE" },
         "sand" => if ru { "ПЕСОК" } else { "SAND" },
         "moss" => if ru { "МОХ" } else { "MOSS" },
