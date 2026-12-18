@@ -159,10 +159,17 @@ impl WgpuBackend {
             || scene
                 .objects
                 .iter()
-                .any(|o| matches!(o.shape, moraine::scene::Shape::Csg { .. }) || o.lattice.is_some())
+                .any(|o| {
+                    matches!(
+                        o.shape,
+                        moraine::scene::Shape::Csg { .. }
+                            | moraine::scene::Shape::Mesh { .. }
+                            | moraine::scene::Shape::MeshData(_)
+                    ) || o.lattice.is_some()
+                })
         {
             return Err(
-                "GPU-бэкенд: в сцене есть CSG/metaballs/lattice — они реализованы только в CPU-пути (--backend cpu)"
+                "GPU-бэкенд: в сцене есть CSG/metaballs/lattice/mesh — они реализованы только в CPU-пути (--backend cpu)"
                     .into(),
             );
         }
@@ -241,6 +248,7 @@ impl WgpuBackend {
                 // Tree разворачивается при сборке сцены; сюда не попадает
                 moraine::scene::Shape::Tree { .. } => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
                 moraine::scene::Shape::Csg { .. } => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
+                moraine::scene::Shape::Mesh { .. } | moraine::scene::Shape::MeshData(_) => (0.0f32, [0.01f32, 0.0, 0.0, 0.0]),
             };
             let yaw = o.yaw_deg.to_radians();
             sph.extend_from_slice(&[o.c.x, o.c.y, o.c.z, kindf]);

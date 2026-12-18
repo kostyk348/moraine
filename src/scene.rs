@@ -8,6 +8,7 @@ use crate::dte::DteGraph;
 use crate::env::EnvMap;
 use crate::material::TerrainMaterials;
 use crate::material::{Material, LAYER_GRASS, LAYER_ROCK, LAYER_SAND, LAYER_SNOW};
+use crate::mesh::Mesh;
 use crate::math::{Ray, V3};
 use crate::noise::{fbm2, ridged2};
 use crate::sky::Sky;
@@ -26,6 +27,11 @@ pub enum Shape {
     Tree { h: f32 },
     /// CSG-объект (узел 17, WP9): булева операция над двумя выпуклыми примитивами (CPU-путь).
     Csg { op: BoolOp, a: Box<CsgPrim>, b: Box<CsgPrim> },
+    /// Импорт OBJ-меша (WP12, узел 22): путь к файлу в документе; при сборке сцены
+    /// заменяется на `MeshData` (загруженный меш с BVH, CPU-путь).
+    Mesh { file: String },
+    /// Загруженный меш (только рантайм; в JSON не пишется).
+    MeshData(Arc<Mesh>),
 }
 
 /// Разброс копий объекта (узел 19, инстансы): count копий (1..=32), центр в c, смещения
@@ -253,6 +259,12 @@ impl Object {
         Object { c, shape: Shape::Cylinder { r0, r1, h }, yaw_deg: 0.0, material, mat_idx: 0, instances: None, lattice: None }
     }
     /// CSG-объект: op(a, b) с одним материалом (CPU-путь; GPU-бэкенд такие сцены отклоняет).
+    /// Объект-меш из OBJ-файла (WP12): вершины меша в локальных координатах (мировые при c=0),
+    /// `yaw_deg` — поворот вокруг Y, `c` — смещение.
+    pub fn mesh(c: V3, file: String, yaw_deg: f32, material: Material) -> Object {
+        Object { c, shape: Shape::Mesh { file }, yaw_deg, material, mat_idx: 0, instances: None, lattice: None }
+    }
+
     pub fn csg(op: BoolOp, a: CsgPrim, b: CsgPrim, material: Material) -> Self {
         Object {
             c: V3::new(0.0, 0.0, 0.0),
@@ -285,6 +297,7 @@ impl Object {
             Shape::Box { .. } => 4,
             Shape::Cylinder { .. } | Shape::Tree { .. } => 5,
             Shape::Csg { .. } => 6,
+            Shape::Mesh { .. } | Shape::MeshData(_) => 7,
         }
     }
     /// Габаритный радиус (для отбраковки/камеры).
@@ -310,6 +323,8 @@ impl Object {
             Shape::Cylinder { r0, r1, h } => (r0.max(r1).powi(2) + h * h).sqrt(),
             Shape::Tree { h } => h,
             Shape::Csg { .. } => 0.0,
+            Shape::Mesh { .. } => 0.0,
+            Shape::MeshData(ref m) => m.bound_r(),
         }
     }
 
@@ -339,6 +354,17 @@ impl Object {
             return crate::implicit::csg_hit(*op, a, b, ray, tmin, tmax);
         }
         match self.shape {
+            Shape::Mesh { .. } => None,
+            Shape::MeshData(ref m) => {
+                let yaw = self.yaw_deg.to_radians();
+                let (sy, cy) = (yaw.sin(), yaw.cos());
+                let rel = ray.o - self.c;
+                let lo = V3::new(cy * rel.x - sy * rel.z, rel.y, sy * rel.x + cy * rel.z);
+                let ld = V3::new(cy * ray.d.x - sy * ray.d.z, ray.d.y, sy * ray.d.x + cy * ray.d.z);
+                let (t, n) = m.hit(&lo, &ld, tmin, tmax)?;
+                let nw = V3::new(cy * n.x + sy * n.z, n.y, -sy * n.x + cy * n.z);
+                Some((t, nw.norm()))
+            }
             Shape::Sphere { r } => {
                 let oc = ray.o - self.c;
                 let b = oc.dot(ray.d);
@@ -504,6 +530,7 @@ impl Object {
             }
             Shape::Tree { .. } => V3::new(0.0, 1.0, 0.0),
             Shape::Csg { .. } => V3::new(0.0, 1.0, 0.0),
+            Shape::Mesh { .. } | Shape::MeshData(_) => V3::new(0.0, 1.0, 0.0),
             Shape::Box { half } => {
                 let yaw = self.yaw_deg.to_radians();
                 let (s, c) = (yaw.sin(), yaw.cos());

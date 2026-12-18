@@ -172,6 +172,7 @@ fn object_mesh(o: &Object) -> Option<Mesh> {
         Shape::Cylinder { r0, r1, h } => Some(cylinder_mesh(o.c, r0, r1, h, 24)),
         Shape::Tree { .. } => None,
         Shape::Csg { .. } => None,
+        Shape::Mesh { .. } | Shape::MeshData(_) => None,
     }
 }
 

@@ -62,8 +62,10 @@ jobs:
       - name: Smoke test CLI (no GPU)
         shell: bash
         run: |
+          mkdir -p out
           ./target/release/moraine${{ matrix.bin_ext }} --help | head -1
           ./target/release/moraine${{ matrix.bin_ext }} --out out/ci-smoke.png --w 96 --h 54 --spp 1 --terrain 32 --style toon
+          ls -la out/ci-smoke.png
       - name: Package
         shell: bash
         run: |

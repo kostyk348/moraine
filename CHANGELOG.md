@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.0 — 2026-12-18 (WP12: импорт OBJ-мешей с BVH; паритет 22/7/1)
+
+### Ядро (`moraine`)
+- **`src/mesh.rs`**: `Mesh::parse_obj` (`v`/`f`, `v/vt/vn`, отрицательные индексы, веер, ошибки с номерами
+  строк), BVH median-split, Möller–Trumbore, `Mesh::hit`, `load_cached` (`Arc`-кэш по пути).
+- **OBJ-импорт в сцене**: `Shape::Mesh { file }` → `Shape::MeshData(Arc<Mesh>)` при сборке; `Object::mesh`;
+  `hit` в локальном кадре (center+yaw), `bound_r`, `exchange` пропускает меши.
+- **JSON**: `{"kind": "mesh", "center": [...], "file": "...", "yaw_deg": ..., "material": ...}`; строгие
+  ошибки `objects[i].file: …`; `Shape::Mesh/Csg` и `MeshData` сериализуются/отклоняются корректно.
+- **GPU**: отклоняет сцены с `Mesh` (`CSG/metaballs/lattice/mesh … --backend cpu`).
+- **GUI**: outliner показывает `МЕШ (OBJ)` + имя файла; ФОРМА для меша — пустая (правится в JSON).
+
+### CI
+- Первый прогон CI (v0.12.0): core-tests ubuntu/windows/macos — success, сборка workspace на всех ОС
+  прошла, упал только smoke из-за отсутствующего каталога `out/`; исправлено `mkdir -p out` + проверка файла.
+
+### Проверено
+- Тесты ядра: **81/81** (+5). GPU `--lib` 2/2; `cargo check -p moraine-ui` чисто.
+- Демо `scenes/wp12-mesh.moraine.json` (тор `scenes/models/torus.obj` + сфера): CPU 640×360×8 — 2.75 с,
+  lum 127.9, std 45.6, <40 1.0 %, >220 0.4 %; `--mode compare` PASS.
+- Паритет: **22 ✅ / 7 🟡 / 1 ⬜** (97 % затронуто, 73 % сделано). Остались 🟡: Sky Lab, вода, DTE-цвета/
+  Ramp/alpha/bump+граф, волюметрика, reflect+refract, GUI (ввод чисел/редакторы), 3D-текст (нет движка).
+
 ## 0.12.0 — 2026-12-18 (WP11: стилизации кадра, undo/redo, кроссплатформенный CI)
 
 ### Ядро (`moraine`)

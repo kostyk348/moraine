@@ -113,8 +113,21 @@ impl SceneDoc {
                 }
             }
         }
+        let mut objs = self.objects.clone();
+        for o in objs.iter_mut() {
+            if let Shape::Mesh { file } = &o.shape {
+                let f = file.clone();
+                o.shape = match crate::mesh::load_cached(&f) {
+                    Ok(m) => Shape::MeshData(m),
+                    Err(e) => {
+                        eprintln!("moraine: mesh «{f}»: {e} — пропущено");
+                        Shape::MeshData(std::sync::Arc::new(crate::mesh::Mesh::empty(&f)))
+                    }
+                };
+            }
+        }
         (
-            p.build_with_objects(self.objects.clone()),
+            p.build_with_objects(objs),
             self.camera.to_camera(aspect),
         )
     }
@@ -232,6 +245,13 @@ impl SceneDoc {
                         inst_json(o)
                     ));
                 }
+                Shape::Mesh { ref file } => {
+                    s.push_str(&format!(
+                        "{{\"kind\": \"mesh\", \"center\": [{}, {}, {}], \"file\": \"{}\", \"yaw_deg\": {}, \"material\": {}{}}}",
+                        o.c.x, o.c.y, o.c.z, esc(file), o.yaw_deg, mat_json(&o.material), inst_json(o)
+                    ));
+                }
+                Shape::MeshData(_) => s.push_str("null"),
             }
         }
         if !self.objects.is_empty() {
@@ -501,6 +521,28 @@ impl SceneDoc {
                             ob.instances = parse_instances(oo, &ctx)?;
                             v.push(ob);
                         }
+                        "mesh" => {
+                            check_keys(oo, &["kind", "center", "file", "yaw_deg", "material", "instances"], &ctx)?;
+                            let c = want_vec3(oo, "center", &ctx)?;
+                            let file = match get(oo, "file") {
+                                Some(J::Str(f)) if !f.trim().is_empty() => f.clone(),
+                                Some(J::Str(_)) => return Err(format!("{ctx}.file: пустое имя файла")),
+                                Some(_) => return Err(format!("{ctx}.file: ожидалась строка")),
+                                None => return Err(format!("{ctx}.file: поле обязательно")),
+                            };
+                            crate::mesh::load_cached(&file).map_err(|e| format!("{ctx}.file: {e}"))?;
+                            let yaw = opt_num(oo, "yaw_deg", 0.0, &ctx)?;
+                            if !yaw.is_finite() {
+                                return Err(format!("{ctx}.yaw_deg: не число"));
+                            }
+                            let mat = match get(oo, "material") {
+                                Some(m) => parse_material(m, &format!("{ctx}.material"))?,
+                                None => Material::default(),
+                            };
+                            let mut ob = Object::mesh(V3::new(c[0], c[1], c[2]), file, yaw, mat);
+                            ob.instances = parse_instances(oo, &ctx)?;
+                            v.push(ob);
+                        }
                         "csg" => {
                             check_keys(oo, &["kind", "op", "a", "b", "material", "instances"], &ctx)?;
                             let op = match get(oo, "op") {
@@ -535,7 +577,7 @@ impl SceneDoc {
                         }
                         other => {
                             return Err(format!(
-                                "{ctx}.kind: ожидалось \"sphere\", \"box\", \"cylinder\", \"tree\" или \"csg\", получено «{other}»"
+                                "{ctx}.kind: ожидалось \"sphere\", \"box\", \"cylinder\", \"tree\", \"mesh\" или \"csg\", получено «{other}»"
                             ));
                         }
                     }
@@ -2020,5 +2062,78 @@ mod wp11_tests {
         assert!(err.contains("style") && err.contains("oil"), "{err}");
         let err = SceneDoc::from_json(r#"{"version": 2, "style": 3}"#).unwrap_err();
         assert!(err.contains("ожидалась строка"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod wp12_tests {
+    use super::*;
+
+    fn tmp_obj(tag: &str, body: &str) -> String {
+        let mut p = std::env::temp_dir();
+        p.push(format!("moraine_wp12_{}_{}.obj", tag, std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    const TETRA: &str = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+
+    #[test]
+    fn mesh_scene_roundtrip_and_hit() {
+        let f = tmp_obj("ok", TETRA);
+        let js = format!(
+            r#"{{"version": 2, "objects": [{{"kind": "mesh", "center": [100, 5, 200], "file": "{f}", "yaw_deg": 30, "material": {{"albedo": [0.4,0.3,0.2]}}}}]}}"#
+        );
+        let doc = SceneDoc::from_json(&js).unwrap();
+        assert!(matches!(doc.objects[0].shape, Shape::Mesh { .. }));
+        let out = doc.to_json();
+        assert!(out.contains("\"kind\": \"mesh\"") && out.contains("\"file\": \""), "{out}");
+        let back = SceneDoc::from_json(&out).unwrap();
+        assert_eq!(back, doc);
+        // сборка: меш загружен, луч попадает в призму-тетраэдр над центром
+        let (scene, _cam) = doc.build(1.0);
+        assert!(matches!(scene.objects[0].shape, Shape::MeshData(_)));
+        let (s2, _) = doc.build(1.0);
+        // кэш: та же Arc-геометрия
+        let (a, b) = match (&scene.objects[0].shape, &s2.objects[0].shape) {
+            (Shape::MeshData(x), Shape::MeshData(y)) => (x.clone(), y.clone()),
+            _ => panic!("MeshData"),
+        };
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "кэш меша должен возвращать ту же Arc");
+        let r = crate::math::Ray { o: V3::new(101.0, 6.0, 300.0), d: V3::new(0.0, 0.0, -1.0) };
+        let (t, n) = scene.objects[0].hit(&r, 1e-2, 1e6).expect("луч в тетраэдр");
+        assert!(t > 40.0 && t < 200.0, "t={t}");
+        assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite(), "{n:?}");
+        let _ = std::fs::remove_file(f.replace('/', "\\"));
+    }
+
+    #[test]
+    fn mesh_errors_with_paths() {
+        let cases: Vec<(String, &str)> = vec![
+            (r#"{"version": 2, "objects": [{"kind": "mesh", "center": [0,0,0]}]}"#.into(), "objects[0].file: поле обязательно"),
+            (r#"{"version": 2, "objects": [{"kind": "mesh", "center": [0,0,0], "file": "  "}]}"#.into(), "objects[0].file: пустое имя"),
+            (r#"{"version": 2, "objects": [{"kind": "mesh", "center": [0,0,0], "file": 5}]}"#.into(), "objects[0].file: ожидалась строка"),
+            (
+                format!(r#"{{"version": 2, "objects": [{{"kind": "mesh", "center": [0,0,0], "file": "no_such_{}.obj"}}]}}"#, std::process::id()),
+                "objects[0].file: не удалось прочитать",
+            ),
+            (r#"{"version": 2, "objects": [{"kind": "mesh", "center": [0,0,0], "file": "x.obj", "wat": 1}]}"#.into(), "неизвестное поле «wat»"),
+        ];
+        for (js, want) in cases {
+            let e = SceneDoc::from_json(&js).unwrap_err();
+            assert!(e.contains(want), "ждём «{want}», получили «{e}»");
+        }
+        // файл без граней / битый OBJ
+        let bad = tmp_obj("bad", "v 0 0 0\nv 1 0 0\n");
+        let js = format!(r#"{{"version": 2, "objects": [{{"kind": "mesh", "center": [0,0,0], "file": "{bad}"}}]}}"#);
+        let e = SceneDoc::from_json(&js).unwrap_err();
+        assert!(e.contains("objects[0].file:") && e.contains("нет граней"), "{e}");
+        let _ = std::fs::remove_file(bad.replace('/', "\\"));
+        // yaw не число
+        let f = tmp_obj("yaw", TETRA);
+        let js = format!(r#"{{"version": 2, "objects": [{{"kind": "mesh", "center": [0,0,0], "file": "{f}", "yaw_deg": "a"}}]}}"#);
+        let e = SceneDoc::from_json(&js).unwrap_err();
+        assert!(e.contains("yaw_deg") || e.contains("не число"), "{e}");
+        let _ = std::fs::remove_file(f.replace('/', "\\"));
     }
 }

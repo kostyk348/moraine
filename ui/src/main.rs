@@ -1067,6 +1067,11 @@ impl MoraineApp {
                         }
                         .to_string(),
                     ),
+                    ObjShape::Mesh { ref file } => (
+                        tr(self.lang, "kindmesh"),
+                        file.rsplit('/').next().unwrap_or("OBJ").to_string(),
+                    ),
+                    ObjShape::MeshData(_) => (tr(self.lang, "kindmesh"), "OBJ".to_string()),
                 }
             } else {
                 let l = &self.doc.params.lights[idx - n_obj];
@@ -1377,6 +1382,9 @@ impl MoraineApp {
                         }
                         ObjShape::Csg { .. } => {
                             // CSG-геометрия редактируется в JSON (a/b/op); здесь только заголовок
+                        }
+                        ObjShape::Mesh { .. } | ObjShape::MeshData(_) => {
+                            // WP12: путь к OBJ и поворот правятся в JSON (kind:"mesh", file, yaw_deg)
                         }
                     }
                     // инстансы (узел 19, WP7): копии + разброс (высота по рельефу при сборке)
@@ -2092,6 +2100,7 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "csgunion" => if ru { "ОБЪЕДИНЕНИЕ" } else { "UNION" },
         "csgsub" => if ru { "ВЫЧИТАНИЕ" } else { "SUBTRACT" },
         "csgint" => if ru { "ПЕРЕСЕЧЕНИЕ" } else { "INTERSECT" },
+        "kindmesh" => if ru { "МЕШ (OBJ)" } else { "MESH (OBJ)" },
         "style" => if ru { "СТИЛЬ" } else { "STYLE" },
         "st_none" => if ru { "БЕЗ" } else { "NONE" },
         "st_toon" => if ru { "КОМИКС" } else { "TOON" },

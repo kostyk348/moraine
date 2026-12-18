@@ -16,7 +16,7 @@
 | **WP2: формат сцены `*.moraine.json` v1** | мини-JSON без зависимостей (парсер/писатель/строгая схема с путями ошибок); CLI `--scene/--save-scene`; GUI: старт из `scenes/start.moraine.json`, кнопка SAVE SCENE; фикстура `scenes/study-07.moraine.json` | `--scene scenes/study-07.moraine.json` даёт **байт-в-байт** тот же кадр, что дефолтный запуск (`cmp` OK); 7 тестов; `--save-scene` + `--seed 42` → перечитывается |
 | **WP3-ядро: DTE** | граф скалярных полей [0,1]: 5 типов узлов (Noise fBm/ridged, Ramp, Blend 7 режимов, Warp, Const), ацикличность по построению; **16-битная карта высот** и регенерация в любом разрешении; канонический граф RIDGED FIELD; CLI `--dte-terrain` | тест `heightmap_16bit_regenerates_identically`: 64² vs 256² — **65×65 общих точек совпадают точно**, значения на сетке q/65535; `out/dte-640.png` (diff 70 % пикселей от встроенного рельефа при mean 102.2/std 51.2) |
 | Тесты ядра | **31/31** (`cargo test --release -p moraine`) | было 18 → +6 DTE +7 JSON-сцены |
-| Паритет с Bryce | **21 ✅ / 8 🟡 / 1 ⬜ из 30** → затронуто 29/30 = **97 %**, сделано 21/30 = **70 %** | `scripts/count_parity.py` |
+| Паритет с Bryce | **22 ✅ / 7 🟡 / 1 ⬜ из 30** → затронуто 29/30 = **97 %**, сделано 22/30 = **73 %** | `scripts/count_parity.py` |
 | Репозиторий | публичный, `master`, AGPL-3.0, v0.4.0 | https://github.com/kostyk348/moraine |
 
 **«Не хуже Bryce и ещё лучше» — где мы честно лучше уже сейчас** (измеримо): 64-bit native (Bryce 7 —
@@ -117,7 +117,7 @@ GUI читает `scenes/start.moraine.json`, если лежит рядом.
 
 ---
 
-## 6. Паритет с Bryce: 21 ✅ / 8 🟡 / 1 ⬜ из 30 (затронуто 97 %, сделано 70 %)
+## 6. Паритет с Bryce: 22 ✅ / 7 🟡 / 1 ⬜ из 30 (затронуто 97 %, сделано 73 %)
 
 | # | Узел Bryce | Статус | Подтверждение / чего нет |
 |---|---|---|---|
@@ -142,7 +142,7 @@ GUI читает `scenes/start.moraine.json`, если лежит рядом.
 | 19 | Instancing | ✅ | `instances {count, radius, seed}` у любого объекта (1..32 копий в диске, детерминированный хэш, высота по рельефу, yaw-джиттер; предел сцены 160 объектов); GUI: слайдеры КОПИИ/РАЗБРОС; нет массивов-инстансов и масштаба копий |
 | 20 | Lattice / деформации | ✅ | `lattice` (3×3, построчно) у sphere/box/cylinder: аффинная деформация `p_local = L·(p−c)` — растяжение по осям (сфера→эллипсоид), скос/shear (бокс→параллелепипед), наклон колонн; прямая задача: луч в локальный кадр (направление нормируется, `t_local = s·t_world`), нормаль мира `Lᵀ·n_local`; `Lattice::new` валидирует abs(det) ≥ 1e-4, строит обратную. CPU-путь; **GPU-бэкенд отклоняет** (как CSG/metaballs). JSON `"lattice": [[…],[…],[…]]`, только для sphere/box/cylinder, ошибки с путями. Тесты: эллипсоид (полуось X=20, Y=Z=10, промах), скос (t=15, нормаль (−0.894, 0, −0.447), грань Z без наклона), round-trip и 5 ошибочных кейсов. Нет свободной решётки FFD с узлами и твиста (неаффинные деформации) |
 | 21 | Trees / billboard-растительность | ✅ | процедурная **ель** (`kind:"tree"`, height → ствол + 3 конуса, кора/хвоя); ставится на рельеф (`ground_y` в GUI), инстансится в рощу; billboard-листвы нет |
-| 22 | Импорт/экспорт OBJ, DEM | 🟡 | **экспорт OBJ** (рельеф + все примитивы: сфера/бокс/цилиндр, `o terrain` + `o obj_i`, `usemtl mat_id`), **экспорт/импорт DEM** (Esri ASCII grid `.asc`: `terrain.dem` + `dem_scale`, билинейный ресемплинг на сетку рельефа); CLI `--export-obj/--export-dem`; **импорта OBJ-мешей нет** (у рендера нет BVH по треугольникам) |
+| 22 | Импорт/экспорт OBJ, DEM | ✅ | **экспорт OBJ** (рельеф + примитивы, 38 047 вершин / 37 728 граней), **DEM** `.asc` (round-trip < 2e-3); **импорт OBJ-мешей (WP12)**: объект `{"kind":"mesh","center":[…],"file":"…obj","yaw_deg":…,"material":…}` — парсер `v`/`f` (`v/vt/vn`, отрицательные индексы, триангуляция веером, ошибки с номером строки), BVH по треугольникам (median-split по длинной оси центроидов, листья ≤4, стек обхода 64), пересечение Möller–Trumbore (двустороннее, нормаль к лучу), поворот yaw + смещение `center`, глобальный кэш `Arc<Mesh>` по пути; в сцене `Shape::Mesh{file}` → при сборке `Shape::MeshData(Arc<Mesh>)`; ошибки `objects[i].file: …` (пусто/тип/нет файла/нет граней), `yaw_deg`; CPU-путь — **GPU отклоняет** (сообщение `CSG/metaballs/lattice/mesh`); меши в экспорт OBJ не возвращаются и в GUI-панели не редактируются (путь/yaw в JSON); тесты: 3 mesh + 2 scene_doc (round-trip, кэш-Arc, попадание, 7 ошибок) |
 | 23 | DTE (Deep Texture Editor) — граф компонентов | 🟡 | ядро: 5 типов узлов, **18 режимов смешения** (mix/mul/add/screen/diff/max/min/overlay/softlight/hardlight/dodge/burn/exclusion/subtract/divide/average/negate/reflect), ацикличность, RIDGED FIELD, 16-бит heightmap; **нет цветовых Ramp-палитр, каналов alpha/bump-материалов из DTE, редактора графа в GUI** |
 | 24 | Прозрачные / преломляющие материалы | ✅ | `Material.opacity/ior`: Снеллиус (CPU ≡ WGSL `refract`), вход/выход, ПВО, Шлик·sky, `sun_visibility` (стекло не даёт полную тень); тест `glass_object_roundtrip`, GPU `--objects-demo` PASS; приближение: одна ветка (refract ИЛИ reflect), без дисперсии/поглощения |
 | 25 | Источники света (radial/spot/area) | ✅ | точечные и прожекторные: `lights[]` (до 32), затухание `I/(1+d²/r²)`, конус `angle_deg/soft_deg` (smoothstep), тени до источника (max_t), блики Блинна-Фонга; CPU ≡ WGSL — 2 источника + мягкое солнце + env: mean 0.011/255, 99.972 % ≤2, PASS (`--wp6-demo`); в GUI: `+ СВЕТ`, вкладка СВЕТ; area-света нет |
@@ -615,3 +615,43 @@ max 65 (единичный пиксель на кромке гало), **PASS**;
 - 🟡: Sky Lab (объёмный туман/многослойные облака), вода (глубина/каустики), DTE-цвета/Ramp/alpha/bump +
   редактор графа, волюметрика (god rays), ветвление reflect+refract, OBJ-импорт (BVH), GUI (ввод чисел
   с клавиатуры, редакторы env/слоёв/CSG/lattice). ⬜: `.bry` — сознательно.
+
+---
+
+## 19. v0.13.0 — WP12: импорт OBJ-мешей с BVH (узел 22 → ✅)
+
+**Паритет: 22 ✅ / 7 🟡 / 1 ⬜ из 30 (затронуто 97 %, сделано 73 %).** Закрыт узел 22: импорт и экспорт
+OBJ/DEM работают в обе стороны (кроме возврата импортированных мешей в экспорт и их GUI-правки).
+
+### `src/mesh.rs`
+- `Mesh::parse_obj`: `v x y z`, `f` с `a`, `a/b`, `a//b`, `a/b/c`, отрицательные индексы, триангуляция
+  веером; ошибки с номером строки («строка N: … вне диапазона / меньше 3 вершин / не число / нет граней»);
+  нечисловые/неконечные координаты отвергаются.
+- BVH: `build_rec` median-split по длинной оси центроидов (листья ≤4 треугольника), массив `order`
+  и узлы `BvhNode{min,max,left,right,start,count}`; сборка O(N log N), traversing стек 64, slab с
+  защитой от нулевых компонент `d`; `tri_hit` Möller–Trumbore (det-порог 1e-10, двусторонний, нормаль
+  обращается к лучу).
+- Кэш: `load_cached(path) -> Arc<Mesh>` через `OnceLock<Mutex<HashMap>>` (файл читается один раз за процесс).
+
+### Интеграция
+- `Shape::Mesh { file }` (документ) и `Shape::MeshData(Arc<Mesh>)` (рантайм); `Object::mesh`; `hit` —
+  локальный кадр (yaw+center), `bound_r = max(|min|,|max|)`, `normal_at` fallback +Y; `exchange::object_mesh`
+  → `None`; `scene_doc` — `kind:"mesh"` (ключи `kind, center, file, yaw_deg, material, instances`), строгие
+  ошибки; `SceneDoc::build` заменяет `Mesh{file}` на `MeshData` (ошибка → eprintln и пустой меш).
+- GPU: ранний отказ расширен на `Mesh/MeshData`; сообщение `GPU-бэкенд: в сцене есть
+  CSG/metaballs/lattice/mesh — … (--backend cpu)`. Матчинг в буферах gpu — fallback-ветка.
+- GUI: outliner показывает `МЕШ (OBJ)` с именем файла; вкладка ФОРМА для mesh пустая (путь/yaw в JSON);
+  прочие матчинги покрыты.
+
+### Проверено
+- Тесты ядра: **81/81** (+5: cube hit/мисс/tmax/нормали; формы `f`, отриц. индексы, 6 ошибок парсера;
+  сетка 120 треугольников — все лучи попадают; scene_doc: round-trip + загрузка + Arc-кэш + попадание
+  лучом, 7 ошибочных кейсов). `moraine-gpu --lib`: 2/2 PASS; `cargo check -p moraine-ui` чисто.
+- Демо: `scenes/models/torus.obj` (36×18, 1296 граней), `scenes/wp12-mesh.moraine.json` — тор в золотом
+  материале + сфера на STUDY 07; CPU 640×360×8 — 2.75 с, кадр в норме (lum 127.9, std 45.6, <40 1.0 %,
+  >220 0.4 %); `moraine-gpu --mode compare` default — **PASS**.
+
+### CI (v0.12.0 → v0.13.0)
+- Первый прогон `.github/workflows/ci.yml`: `core-tests` на ubuntu/windows/macos — **success**; сборка
+  workspace на всех трёх ОС прошла, упал только smoke-шаг из-за отсутствующей папки `out/` (она не в git).
+  Исправлено: `mkdir -p out` + `ls -la out/ci-smoke.png` (проверка файла) перед smoke; прогон на v0.13.0.
