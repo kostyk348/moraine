@@ -172,8 +172,9 @@ impl SceneDoc {
             self.camera.fov_y_deg
         ));
         s.push_str(&format!(
-            "  \"sky\": {{\"sun_az_deg\": {}, \"sun_el_deg\": {}, \"cloud_cover\": {}, \"fog\": {}, \"ambient\": {}, \"exposure\": {}, \"sun_soft_deg\": {}}},\n",
-            p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure, p.sun_soft_deg
+            "  \"sky\": {{\"sun_az_deg\": {}, \"sun_el_deg\": {}, \"cloud_cover\": {}, \"fog\": {}, \"ambient\": {}, \"exposure\": {}, \"sun_soft_deg\": {}{}}},\n",
+            p.sun_az_deg, p.sun_el_deg, p.cloud_cover, p.fog, p.ambient, p.exposure, p.sun_soft_deg,
+            if p.god_rays > 0.0 { format!(", \"god_rays\": {}", p.god_rays) } else { String::new() }
         ));
         s.push_str(&format!(
             "  \"terrain\": {{\"seed\": {}, \"n\": {}, \"sea_level\": {}, \"water\": {}{},\n    \"materials\": {{\"snow_line\": [{}, {}], \"rock_slope\": [{}, {}], \"rock_rel\": [{}, {}],\n",
@@ -342,7 +343,7 @@ impl SceneDoc {
             let so = as_obj(sk, "sky")?;
             check_keys(
                 so,
-                &["sun_az_deg", "sun_el_deg", "cloud_cover", "fog", "ambient", "exposure", "sun_soft_deg"],
+                &["sun_az_deg", "sun_el_deg", "cloud_cover", "fog", "ambient", "exposure", "sun_soft_deg", "god_rays"],
                 "sky",
             )?;
             p.sun_az_deg = opt_num(so, "sun_az_deg", p.sun_az_deg, "sky")?;
@@ -354,6 +355,10 @@ impl SceneDoc {
             p.sun_soft_deg = opt_num(so, "sun_soft_deg", p.sun_soft_deg, "sky")?;
             if !(0.0..=5.0).contains(&p.sun_soft_deg) {
                 return Err("sky.sun_soft_deg: нужно 0..5".to_string());
+            }
+            p.god_rays = opt_num(so, "god_rays", p.god_rays, "sky")?;
+            if !(0.0..=4.0).contains(&p.god_rays) {
+                return Err("sky.god_rays: нужно 0..4".to_string());
             }
             if !(0.0..=1.0).contains(&p.cloud_cover) {
                 return Err("sky.cloud_cover: нужно 0..1".to_string());
@@ -2135,5 +2140,30 @@ mod wp12_tests {
         let e = SceneDoc::from_json(&js).unwrap_err();
         assert!(e.contains("yaw_deg") || e.contains("не число"), "{e}");
         let _ = std::fs::remove_file(f.replace('/', "\\"));
+    }
+}
+
+#[cfg(test)]
+mod wp13_tests {
+    use super::*;
+
+    #[test]
+    fn god_rays_roundtrip_and_errors() {
+        let doc0 = SceneDoc::from_params(&SceneParams::default());
+        let j0 = doc0.to_json();
+        assert!(!j0.contains("god_rays"), "0 не пишется");
+        let mut doc = SceneDoc::from_params(&SceneParams::default());
+        doc.params.god_rays = 0.8;
+        let js = doc.to_json();
+        assert!(js.contains("\"god_rays\": 0.8"), "{js}");
+        let back = SceneDoc::from_json(&js).unwrap();
+        assert_eq!(back.params.god_rays, 0.8);
+        assert_eq!(back, doc);
+        let e = SceneDoc::from_json(r#"{"version": 2, "sky": {"god_rays": -1}}"#).unwrap_err();
+        assert!(e.contains("god_rays") && e.contains("0..4"), "{e}");
+        let e = SceneDoc::from_json(r#"{"version": 2, "sky": {"god_rays": 9}}"#).unwrap_err();
+        assert!(e.contains("0..4"), "{e}");
+        let e = SceneDoc::from_json(r#"{"version": 2, "sky": {"god_rays": "x"}}"#).unwrap_err();
+        assert!(e.contains("god_rays"), "{e}");
     }
 }

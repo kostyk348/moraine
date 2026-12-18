@@ -16,7 +16,7 @@ use moraine::scene_doc::{SceneDoc, FORMAT_VERSION};
 
 fn print_help() {
     println!(
-        "moraine 0.13.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
+        "moraine 0.14.0 — clean-room ландшафтный рендер (CLI; GUI — moraine-ui)\n\
          \n\
          Использование: moraine [опции]\n\
            --out PATH         выходной файл: .png (frame.png), .ppm, .exr (HALF) или .pfm (f32) — HDR линейный (CPU)\n\
@@ -28,6 +28,7 @@ fn print_help() {
            --export-obj PATH   экспорт сцены в Wavefront OBJ (рельеф + примитивы)\n\
            --export-dem PATH   экспорт рельефа в Esri ASCII grid (.asc)\n\
            --style NAME        стиль-постобработка: toon|posterize|noir|blueprint|grain|vignette|none\n\
+           --god-rays F        световые лучи от солнца: 0 — выкл, 1 — норма (0..4)\n\
            --dte-terrain      рельеф из DTE-графа (WP3: 16-битная карта высот, канонический RIDGED FIELD)\n\
            --terrain N        сетка террейна N×N ячеек, 8..4096 (192)\n\
            --seed N           зерно процедурного рельефа и шума сэмплов (7)\n\
@@ -70,6 +71,7 @@ fn main() {
     let mut ov_dry = false;
     let mut ov_dte = false;
     let mut style_override: Option<moraine::style::Style> = None;
+    let mut god_rays_override: Option<f32> = None;
     let mut time_at: Option<f32> = None;
     let mut export_obj_path: Option<String> = None;
     let mut export_dem_path: Option<String> = None;
@@ -96,6 +98,7 @@ fn main() {
                 | "--export-obj"
                 | "--export-dem"
                 | "--style"
+                | "--god-rays"
         );
         if needs_value {
             let Some(v) = args.get(i + 1) else {
@@ -131,6 +134,13 @@ fn main() {
                     style_override = Some(moraine::style::Style::parse(v).unwrap_or_else(|| {
                         die(&format!("--style: неизвестный стиль «{v}» (none|toon|posterize|noir|blueprint|grain|vignette)"))
                     }));
+                }
+                "--god-rays" => {
+                    let f: f32 = v.parse().unwrap_or_else(|_| die(&format!("--god-rays: «{v}» не число")));
+                    if !(0.0..=4.0).contains(&f) {
+                        die("--god-rays: нужно 0..4");
+                    }
+                    god_rays_override = Some(f);
                 }
                 _ => unreachable!(),
             }
@@ -195,6 +205,9 @@ fn main() {
     }
     if let Some(st) = style_override {
         doc.style = st;
+    }
+    if let Some(gr) = god_rays_override {
+        doc.params.god_rays = gr;
     }
     if let Some(t) = time_at {
         let Some(tl) = &doc.timeline else {
@@ -286,6 +299,11 @@ fn main() {
     let t2 = Instant::now();
     if style_on != moraine::style::Style::None {
         moraine::style::apply(style_on, w, h, &mut rgb8);
+    }
+    if doc.params.god_rays > 0.0 && !rgb8.is_empty() {
+        if let Some((u, v)) = moraine::fx::sun_screen(&cam, scene.sky.sun_dir) {
+            moraine::fx::god_rays(w, h, &mut rgb8, (u, v), doc.params.god_rays, moraine::math::V3::new(1.0, 0.84, 0.58));
+        }
     }
     let res = if is_exr {
         moraine::hdr::write_exr(&out, w, h, &lin)

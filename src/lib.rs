@@ -19,6 +19,7 @@ pub mod anim;
 pub mod dte;
 pub mod exchange;
 pub mod env;
+pub mod fx;
 pub mod hdr;
 pub mod image;
 pub mod implicit;

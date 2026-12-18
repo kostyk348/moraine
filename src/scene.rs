@@ -731,6 +731,8 @@ pub struct SceneParams {
     pub terrain_materials: TerrainMaterials,
     /// Угловой радиус солнца (мягкость теней), градусы: 0 — жёсткие тени.
     pub sun_soft_deg: f32,
+    /// Световые лучи от солнца (WP13, узел 14): 0 — выкл, 1 — норма; экранная пост-функция fx::god_rays.
+    pub god_rays: f32,
     /// Дополнительные источники света (до 32).
     pub lights: Vec<Light>,
     /// Карта окружения HDRI (equirect .pfm/.exr); None — аналитическое небо.
@@ -761,6 +763,7 @@ impl Default for SceneParams {
             terrain_dte: None,
             terrain_materials: TerrainMaterials::default(),
             sun_soft_deg: 0.0,
+            god_rays: 0.0,
             lights: Vec::new(),
             env: None,
             terrain_edits: Vec::new(),

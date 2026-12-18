@@ -4,7 +4,7 @@
 
 ![Moraine Atelier — GPU](docs/ui-gpu.png)
 
-## Что это (v0.13.0)
+## Что это (v0.14.0)
 
 - **`moraine`** — ядро (Rust, **0 зависимостей**): процедурный рельеф (fBm + ridged, точное пересечение луча
   с билинейной поверхностью, 2-уровневый DDA, f32), небо с облаками, вода (Fresnel + отражение), тени, туман,
@@ -39,6 +39,8 @@
     чип СТИЛЬ в GUI; в редакторе — **undo/redo** (Ctrl+Z / Ctrl+Y).
   - **Кроссплатформенный CI**: `.github/workflows/ci.yml` — тесты и сборка под Linux/Windows/macOS,
     архивы `moraine-<os>-*` в артефактах и в релизе по тегу `v*`.
+  - **Световые лучи от солнца (WP13, узел 14 → ✅)**: `--god-rays F` / `sky.god_rays` (0..4) / чип `ЛУЧИ` в GUI;
+    экранная пост-функция (потому идентична для CPU и GPU), демо `scenes/wp13-rays.moraine.json`.
   - **Импорт OBJ-мешей (WP12, узел 22 → ✅)**: `{"kind":"mesh", "file":"scenes/models/torus.obj", …}` —
     BVH + Möller–Trumbore, кэш `Arc<Mesh>`, CPU-путь (GPU отклоняет); демо `scenes/wp12-mesh.moraine.json`.
   - **Lattice-деформации (WP10, узел 20)**: `"lattice": [[..],[..],[..]]` у sphere/box/cylinder —
@@ -111,7 +113,7 @@ v1 (`boulders: [{c, r, albedo}]`) по-прежнему читается; зап
 
 DTE-регенерация: 64² vs 256² — 65×65 общих вершин **равны точно** (q = u16, h = h_min + q/65535·(h_max−h_min)).
 
-## Паритет с Bryce: 22 ✅ / 7 🟡 / 1 ⬜ из 30 (затронуто 97 %, сделано 73 %)
+## Паритет с Bryce: 23 ✅ / 6 🟡 / 1 ⬜ из 30 (затронуто 97 %, сделано 77 %)
 
 Закрыто: fractal terrain, солнце+ambient, AA, PNG/PPM, 64-bit, CLI, DTE→16-бит heightmap, bump→нормаль,
 прозрачность/преломление (стекло), HDR EXR/PFM, **мягкие тени**, **источники света (point/spot)**, **HDRI/IBL (env-карты)**.

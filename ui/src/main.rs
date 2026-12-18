@@ -335,6 +335,11 @@ fn worker(ctx: egui::Context, rx: Receiver<Job>, tx: Sender<Done>) {
                 if job.doc.style != moraine::style::Style::None {
                     moraine::style::apply(job.doc.style, job.w, job.h, &mut rgb);
                 }
+                if job.doc.params.god_rays > 0.0 {
+                    if let Some((u, v)) = moraine::fx::sun_screen(&cam, scene.sky.sun_dir) {
+                        moraine::fx::god_rays(job.w, job.h, &mut rgb, (u, v), job.doc.params.god_rays, moraine::math::V3::new(1.0, 0.84, 0.58));
+                    }
+                }
                 done.rgb = rgb;
                 done.totals = totals;
                 if job.kind == JobKind::Full {
@@ -810,6 +815,27 @@ impl MoraineApp {
             let slabel = format!("{}: {}", tr(self.lang, "style"), tr(self.lang, self.doc.style.key()));
             if chip(ui, p, f, srect, "stylechip", &slabel, self.doc.style != moraine::style::Style::None) {
                 self.doc.style = self.doc.style.next();
+                self.presets_active = None;
+                self.auto_full = false;
+                self.dirty_since = Some(Instant::now());
+            }
+        }
+        // WP13: чип световых лучей от солнца (цикл 0 / 0.4 / 0.8 / 1.2)
+        {
+            let rrect = Rect::from_min_size(pos2(sx + 232.0, sy - 2.0), vec2(112.0, 15.0));
+            let rl = format!("{}: {:.1}", tr(self.lang, "rays"), self.doc.params.god_rays);
+            if chip(ui, p, f, rrect, "rayschip", &rl, self.doc.params.god_rays > 0.0) {
+                let cur = self.doc.params.god_rays;
+                let nx = if cur < 0.2 {
+                    0.4
+                } else if cur < 0.6 {
+                    0.8
+                } else if cur < 1.0 {
+                    1.2
+                } else {
+                    0.0
+                };
+                self.doc.params.god_rays = nx;
                 self.presets_active = None;
                 self.auto_full = false;
                 self.dirty_since = Some(Instant::now());
@@ -2101,6 +2127,7 @@ fn tr(l: Lang, key: &'static str) -> &'static str {
         "csgsub" => if ru { "ВЫЧИТАНИЕ" } else { "SUBTRACT" },
         "csgint" => if ru { "ПЕРЕСЕЧЕНИЕ" } else { "INTERSECT" },
         "kindmesh" => if ru { "МЕШ (OBJ)" } else { "MESH (OBJ)" },
+        "rays" => if ru { "ЛУЧИ" } else { "SUN RAYS" },
         "style" => if ru { "СТИЛЬ" } else { "STYLE" },
         "st_none" => if ru { "БЕЗ" } else { "NONE" },
         "st_toon" => if ru { "КОМИКС" } else { "TOON" },
