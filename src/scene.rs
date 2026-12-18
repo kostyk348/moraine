@@ -148,6 +148,83 @@ fn hash_unit(i: u32, seed: u32) -> f32 {
     (x >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// Аффинная решётка-деформация объекта (узел 20, WP10): локальные координаты
+/// `p_local = L · (p − c)`; хранит матрицу L (3×3, построчно) и обратную L⁻¹.
+/// Растяжение по осям, скос (shear), поворот-масштаб: сфера → эллипсоид, бокс → параллелепипед.
+/// Нормаль мира из локальной: Lᵀ·n. Только CPU-путь (GPU такие сцены отклоняет).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lattice {
+    pub m: [[f32; 3]; 3],
+    pub inv: [[f32; 3]; 3],
+}
+
+fn mat3_mul(m: &[[f32; 3]; 3], v: V3) -> V3 {
+    V3::new(
+        m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+        m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+        m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
+    )
+}
+
+impl Lattice {
+    /// Проверка и обращение матрицы; |det| < 1e-4 — ошибка «вырожденная».
+    pub fn new(m: [[f32; 3]; 3]) -> Result<Self, String> {
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        if !det.is_finite() || det.abs() < 1e-4 {
+            return Err("lattice: вырожденная матрица (|det| < 1e-4)".into());
+        }
+        let d = 1.0 / det;
+        let inv = [
+            [
+                (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * d,
+                (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * d,
+                (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * d,
+            ],
+            [
+                (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * d,
+                (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * d,
+                (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * d,
+            ],
+            [
+                (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * d,
+                (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * d,
+                (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * d,
+            ],
+        ];
+        Ok(Lattice { m, inv })
+    }
+    #[inline]
+    pub fn apply(&self, p: V3) -> V3 {
+        mat3_mul(&self.m, p)
+    }
+    #[inline]
+    pub fn apply_inv(&self, p: V3) -> V3 {
+        mat3_mul(&self.inv, p)
+    }
+    /// Нормаль мира из локальной: для p_local = L·(p−c) градиент G(L(p−c)) даёт Lᵀ·n_local
+    /// (а не L⁻ᵀ — та формула верна для отображения «локальное→мировое», а у нас обратное).
+    pub fn normal_to_world(&self, n: V3) -> V3 {
+        let m = &self.m;
+        V3::new(
+            m[0][0] * n.x + m[1][0] * n.y + m[2][0] * n.z,
+            m[0][1] * n.x + m[1][1] * n.y + m[2][1] * n.z,
+            m[0][2] * n.x + m[1][2] * n.y + m[2][2] * n.z,
+        )
+        .norm()
+    }
+    fn frob(m: &[[f32; 3]; 3]) -> f32 {
+        let mut t = 0.0f32;
+        for r in m {
+            for v in r {
+                t += v * v;
+            }
+        }
+        t.sqrt()
+    }
+}
+
 /// Объект сцены: геометрия + материал (inline; в Scene получает индекс материала).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
@@ -160,18 +237,20 @@ pub struct Object {
     pub mat_idx: usize,
     /// Инстансы (WP7): None — один объект.
     pub instances: Option<InstancesSpec>,
+    /// Аффинная решётка-деформация (WP10): None — без деформации.
+    pub lattice: Option<Lattice>,
 }
 
 impl Object {
     pub fn sphere(c: V3, r: f32, material: Material) -> Self {
-        Object { c, shape: Shape::Sphere { r }, yaw_deg: 0.0, material, mat_idx: 0, instances: None }
+        Object { c, shape: Shape::Sphere { r }, yaw_deg: 0.0, material, mat_idx: 0, instances: None, lattice: None }
     }
     pub fn boxx(c: V3, half: V3, yaw_deg: f32, material: Material) -> Self {
-        Object { c, shape: Shape::Box { half }, yaw_deg, material, mat_idx: 0, instances: None }
+        Object { c, shape: Shape::Box { half }, yaw_deg, material, mat_idx: 0, instances: None, lattice: None }
     }
     /// Цилиндр/усечённый конус: низ в c.y (r0), верх в c.y+h (r1).
     pub fn cylinder(c: V3, r0: f32, r1: f32, h: f32, material: Material) -> Self {
-        Object { c, shape: Shape::Cylinder { r0, r1, h }, yaw_deg: 0.0, material, mat_idx: 0, instances: None }
+        Object { c, shape: Shape::Cylinder { r0, r1, h }, yaw_deg: 0.0, material, mat_idx: 0, instances: None, lattice: None }
     }
     /// CSG-объект: op(a, b) с одним материалом (CPU-путь; GPU-бэкенд такие сцены отклоняет).
     pub fn csg(op: BoolOp, a: CsgPrim, b: CsgPrim, material: Material) -> Self {
@@ -181,17 +260,22 @@ impl Object {
             yaw_deg: 0.0,
             material,
             mat_idx: 0,
-            instances: None,
+            instances: None, lattice: None,
         }
     }
 
     /// Процедурная ель высотой h (разворачивается при сборке сцены).
     pub fn tree(c: V3, h: f32) -> Self {
-        Object { c, shape: Shape::Tree { h }, yaw_deg: 0.0, material: Material::default(), mat_idx: 0, instances: None }
+        Object { c, shape: Shape::Tree { h }, yaw_deg: 0.0, material: Material::default(), mat_idx: 0, instances: None, lattice: None }
     }
     /// Задать инстансы (разброс копий по диску).
     pub fn with_instances(mut self, count: u32, radius: f32, seed: u32) -> Self {
         self.instances = Some(InstancesSpec { count, radius, seed });
+        self
+    }
+    /// Задать аффинную решётку-деформацию (узел 20, WP10).
+    pub fn with_lattice(mut self, l: Lattice) -> Self {
+        self.lattice = Some(l);
         self
     }
     /// Код типа для kind-карты: 2 — сфера, 4 — бокс, 5 — цилиндр/конус (0 небо, 1 рельеф, 3 вода).
@@ -205,6 +289,18 @@ impl Object {
     }
     /// Габаритный радиус (для отбраковки/камеры).
     pub fn bound_r(&self) -> f32 {
+        if let Some(lt) = &self.lattice {
+            let tmp = Object {
+                c: V3::new(0.0, 0.0, 0.0),
+                shape: self.shape.clone(),
+                yaw_deg: self.yaw_deg,
+                material: self.material.clone(),
+                mat_idx: self.mat_idx,
+                instances: None,
+                lattice: None,
+            };
+            return tmp.bound_r() * Lattice::frob(&lt.inv).max(1e-3);
+        }
         if let Shape::Csg { a, b, .. } = &self.shape {
             return a.bound_r().max(b.bound_r());
         }
@@ -220,6 +316,25 @@ impl Object {
     /// Ближайшее пересечение луча с объектом в (tmin, tmax): (t, нормаль в точке входа).
     /// O(1): сфера — квадратное уравнение; бокс — slab-тест в локальной системе (поворот -yaw).
     pub fn hit(&self, ray: &Ray, tmin: f32, tmax: f32) -> Option<(f32, V3)> {
+        if let Some(lt) = &self.lattice {
+            // деформация: считаем у недеформированного двойника в локальном кадре (t сохраняется)
+            let tmp = Object {
+                c: V3::new(0.0, 0.0, 0.0),
+                shape: self.shape.clone(),
+                yaw_deg: self.yaw_deg,
+                material: self.material.clone(),
+                mat_idx: self.mat_idx,
+                instances: None,
+                lattice: None,
+            };
+            // направление в локальном кадре НЕ единичное — нормируем и пересчитываем параметр:
+            // |d_l| = s, t_local = s·t_world (иначе квадратное уравнение сферы врёт на масштабе)
+            let dl = lt.apply(ray.d);
+            let s = dl.len().max(1e-8);
+            let ray_l = Ray { o: lt.apply(ray.o - self.c), d: dl * (1.0 / s) };
+            let (t_l, nl) = tmp.hit(&ray_l, tmin * s, tmax * s)?;
+            return Some((t_l / s, lt.normal_to_world(nl)));
+        }
         if let Shape::Csg { op, a, b } = &self.shape {
             return crate::implicit::csg_hit(*op, a, b, ray, tmin, tmax);
         }
@@ -355,6 +470,19 @@ impl Object {
 
     /// Нормаль в точке p без возмущения (для сферы — радиальная; для бокса — по грани).
     pub fn normal_at(&self, p: V3) -> V3 {
+        if let Some(lt) = &self.lattice {
+            let tmp = Object {
+                c: V3::new(0.0, 0.0, 0.0),
+                shape: self.shape.clone(),
+                yaw_deg: self.yaw_deg,
+                material: self.material.clone(),
+                mat_idx: self.mat_idx,
+                instances: None,
+                lattice: None,
+            };
+            let nl = tmp.normal_at(lt.apply(p - self.c));
+            return lt.normal_to_world(nl);
+        }
         if let Shape::Csg { a, b, .. } = &self.shape {
             if crate::implicit::prim_sdf(a, p).abs() <= crate::implicit::prim_sdf(b, p).abs() {
                 return crate::implicit::prim_normal(a, p);
@@ -518,7 +646,7 @@ fn expand_tree(o: &Object) -> Vec<Object> {
         yaw_deg: o.yaw_deg,
         material: bark,
         mat_idx: 0,
-        instances: None,
+        instances: None, lattice: None,
     });
     for (y0, r, th) in [(0.26f32, 0.30f32, 0.42f32), (0.56, 0.22, 0.34), (0.82, 0.15, 0.22)] {
         v.push(Object {
@@ -527,7 +655,7 @@ fn expand_tree(o: &Object) -> Vec<Object> {
             yaw_deg: o.yaw_deg,
             material: leaf,
             mat_idx: 0,
-            instances: None,
+            instances: None, lattice: None,
         });
     }
     v
@@ -918,5 +1046,51 @@ mod wp7_tests {
         // bmax пересчитан: блок у правки содержит новую высоту
         let bi_max = s2.terrain.bmax.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         assert!(bi_max >= s2.terrain.max_h - 0.01, "bmax покрывает max_h");
+    }
+}
+
+#[cfg(test)]
+mod wp10_geom_tests {
+    use super::*;
+    use crate::math::Ray;
+
+    #[test]
+    fn lattice_ellipsoid_and_shear_normal() {
+        // L = diag(0.5, 1, 1): сфера r=10 → эллипсоид с полуосью X = 20 (растяжение в 2 раза)
+        let l = Lattice::new([[0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).unwrap();
+        let o = Object::sphere(V3::new(0.0, 30.0, 0.0), 10.0, Material::boulder()).with_lattice(l);
+        let r = Ray { o: V3::new(-40.0, 30.0, 0.0), d: V3::new(1.0, 0.0, 0.0) };
+        let (t, n) = o.hit(&r, 1e-2, 1e5).expect("эллипсоид");
+        assert!((t - 20.0).abs() < 1e-3, "вход x=−20: t={t}");
+        assert!(n.x < -0.99, "нормаль −x: {n:?}");
+        let ry = Ray { o: V3::new(0.0, 60.0, 0.0), d: V3::new(0.0, -1.0, 0.0) };
+        let (ty, ny) = o.hit(&ry, 1e-2, 1e5).expect("верх эллипсоида");
+        assert!((ty - 20.0).abs() < 1e-3, "t={ty}");
+        assert!(ny.y > 0.99, "нормаль +Y: {ny:?}");
+        let rz = Ray { o: V3::new(0.0, 30.0, -30.0), d: V3::new(0.0, 0.0, 1.0) };
+        let (tz, nz) = o.hit(&rz, 1e-2, 1e5).expect("бок эллипсоида");
+        assert!((tz - 20.0).abs() < 1e-3, "t={tz}");
+        assert!(nz.z < -0.99);
+        // вне эллипсоида: луч по x на y=30+12 (за полуосью Y=10) мимо
+        let rmiss = Ray { o: V3::new(-40.0, 42.0, 0.0), d: V3::new(1.0, 0.0, 0.0) };
+        assert!(o.hit(&rmiss, 1e-2, 1e5).is_none());
+
+        // скос L=[[1,0,.5],[0,1,0],[0,0,1]]: x_l = x + 0.5z — наклонены грани X (грани Z остались
+        // плоскостями z=±5). Луч по +X входит в наклонную грань X: нормаль Lᵀ(−1,0,0) ~ (−0.8944, 0, −0.4472)
+        let sh = Lattice::new([[1.0, 0.0, 0.5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).unwrap();
+        let b = Object::boxx(V3::new(0.0, 0.0, 0.0), V3::new(5.0, 5.0, 5.0), 0.0, Material::rock()).with_lattice(sh);
+        let rx = Ray { o: V3::new(-20.0, 0.0, 0.0), d: V3::new(1.0, 0.0, 0.0) };
+        let (tsh, nsh) = b.hit(&rx, 1e-2, 1e5).expect("скошенный бокс");
+        assert!((tsh - 15.0).abs() < 1e-3, "t={tsh}");
+        assert!((nsh.x + 0.8944272).abs() < 1e-3 && (nsh.z + 0.4472136).abs() < 1e-3, "наклонная нормаль: {nsh:?}");
+        // луч по +Z входит в грань z=−5 — она не наклонена, нормаль ровно −Z
+        let rz2 = Ray { o: V3::new(0.0, 0.0, -20.0), d: V3::new(0.0, 0.0, 1.0) };
+        let (tz2, nz2) = b.hit(&rz2, 1e-2, 1e5).unwrap();
+        assert!((tz2 - 15.0).abs() < 1e-3, "t={tz2}");
+        assert!(nz2.z < -0.99 && nz2.x.abs() < 1e-4, "грань Z без наклона: {nz2:?}");
+        // без деформации та же грань X даёт ровно −X
+        let b0 = Object::boxx(V3::new(0.0, 0.0, 0.0), V3::new(5.0, 5.0, 5.0), 0.0, Material::rock());
+        let (_, n0) = b0.hit(&rx, 1e-2, 1e5).unwrap();
+        assert!(n0.x < -0.99 && n0.z.abs() < 1e-4, "{n0:?}");
     }
 }

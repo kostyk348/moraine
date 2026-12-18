@@ -156,10 +156,14 @@ impl WgpuBackend {
         debug_kinds: bool,
     ) -> Result<(Vec<u8>, Totals), String> {
         if !scene.metaballs.is_empty()
-            || scene.objects.iter().any(|o| matches!(o.shape, moraine::scene::Shape::Csg { .. }))
+            || scene
+                .objects
+                .iter()
+                .any(|o| matches!(o.shape, moraine::scene::Shape::Csg { .. }) || o.lattice.is_some())
         {
             return Err(
-                "GPU-бэкенд: в сцене есть CSG/metaballs — они реализованы только в CPU-пути (--backend cpu)".into(),
+                "GPU-бэкенд: в сцене есть CSG/metaballs/lattice — они реализованы только в CPU-пути (--backend cpu)"
+                    .into(),
             );
         }
         let c = ctx()?;

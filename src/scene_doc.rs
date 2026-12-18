@@ -25,7 +25,7 @@ use crate::camera::Camera;
 use crate::material::{Material, TerrainMaterials};
 use crate::math::V3;
 use crate::anim::{self, Key, Timeline};
-use crate::scene::{Ball, BoolOp, CsgPrim, InstancesSpec, MetaballGroup, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
+use crate::scene::{Ball, BoolOp, CsgPrim, InstancesSpec, Lattice, MetaballGroup, Light, LightKind, TerrainEdit, Object, Scene, SceneParams, Shape};
 
 pub const FORMAT_VERSION: u32 = 2;
 pub const MIN_VERSION: u32 = 1;
@@ -419,7 +419,7 @@ impl SceneDoc {
                     };
                     match kind.as_str() {
                         "sphere" => {
-                            check_keys(oo, &["kind", "center", "r", "material", "instances"], &ctx)?;
+                            check_keys(oo, &["kind", "center", "r", "material", "instances", "lattice"], &ctx)?;
                             let c = want_vec3(oo, "center", &ctx)?;
                             let r = want_num(oo, "r", &ctx)?;
                             if !(r > 0.0 && r.is_finite()) {
@@ -431,10 +431,11 @@ impl SceneDoc {
                             };
                             let mut ob = Object::sphere(V3::new(c[0], c[1], c[2]), r, mat);
                             ob.instances = parse_instances(oo, &ctx)?;
+                            ob.lattice = parse_lattice(oo, &ctx)?;
                             v.push(ob);
                         }
                         "box" => {
-                            check_keys(oo, &["kind", "center", "size", "yaw_deg", "material", "instances"], &ctx)?;
+                            check_keys(oo, &["kind", "center", "size", "yaw_deg", "material", "instances", "lattice"], &ctx)?;
                             let c = want_vec3(oo, "center", &ctx)?;
                             let sz = want_vec3(oo, "size", &ctx)?;
                             if sz.iter().any(|v| !(*v > 0.0 && v.is_finite())) {
@@ -455,10 +456,11 @@ impl SceneDoc {
                                 mat,
                             );
                             ob.instances = parse_instances(oo, &ctx)?;
+                            ob.lattice = parse_lattice(oo, &ctx)?;
                             v.push(ob);
                         }
                         "cylinder" => {
-                            check_keys(oo, &["kind", "center", "r0", "r1", "h", "material", "instances"], &ctx)?;
+                            check_keys(oo, &["kind", "center", "r0", "r1", "h", "material", "instances", "lattice"], &ctx)?;
                             let c = want_vec3(oo, "center", &ctx)?;
                             let r0 = want_num(oo, "r0", &ctx)?;
                             let r1 = want_num(oo, "r1", &ctx)?;
@@ -478,6 +480,7 @@ impl SceneDoc {
                             };
                             let mut ob = Object::cylinder(V3::new(c[0], c[1], c[2]), r0, r1, h, mat);
                             ob.instances = parse_instances(oo, &ctx)?;
+                            ob.lattice = parse_lattice(oo, &ctx)?;
                             v.push(ob);
                         }
                         "tree" => {
@@ -1057,13 +1060,54 @@ fn want_vec3(o: &[(String, J)], k: &str, ctx: &str) -> Result<[f32; 3], String> 
 
 /// Фрагмент `, "instances": {...}` для JSON объекта (пустая строка, если инстансов нет).
 fn inst_json(o: &Object) -> String {
-    match &o.instances {
+    let mut out = match &o.instances {
         Some(i) if i.count > 1 => format!(
             ", \"instances\": {{\"count\": {}, \"radius\": {}, \"seed\": {}}}",
             i.count, i.radius, i.seed
         ),
         _ => String::new(),
+    };
+    if let Some(l) = &o.lattice {
+        let m = &l.m;
+        out.push_str(&format!(
+            ", \"lattice\": [[{}, {}, {}], [{}, {}, {}], [{}, {}, {}]]",
+            m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]
+        ));
     }
+    out
+}
+
+/// Необязательное поле `lattice` (3×3, построчно): аффинная деформация объекта (WP10).
+fn parse_lattice(oo: &[(String, J)], ctx: &str) -> Result<Option<Lattice>, String> {
+    let Some(l) = get(oo, "lattice") else {
+        return Ok(None);
+    };
+    let lctx = format!("{ctx}.lattice");
+    let J::Arr(rows) = l else {
+        return Err(format!("{lctx}: ожидался массив 3×3"));
+    };
+    if rows.len() != 3 {
+        return Err(format!("{lctx}: строк {}, нужно 3", rows.len()));
+    }
+    let mut m = [[0f32; 3]; 3];
+    for (i, r) in rows.iter().enumerate() {
+        let J::Arr(vals) = r else {
+            return Err(format!("{lctx}[{i}]: ожидался массив из 3 чисел"));
+        };
+        if vals.len() != 3 {
+            return Err(format!("{lctx}[{i}]: длина {}, нужно 3", vals.len()));
+        }
+        for (j, v) in vals.iter().enumerate() {
+            let J::Num(x) = v else {
+                return Err(format!("{lctx}[{i}][{j}]: ожидалось число"));
+            };
+            if !x.is_finite() {
+                return Err(format!("{lctx}[{i}][{j}]: не конечно"));
+            }
+            m[i][j] = *x as f32;
+        }
+    }
+    Lattice::new(m).map(Some).map_err(|e| format!("{lctx}: {e}"))
 }
 
 /// Разбор необязательного поля `instances` (узел 19, WP7).
@@ -1904,6 +1948,39 @@ mod wp9_tests {
             (r#"{"version": 2, "metaballs": [{"balls": [[1,2,3,4]], "wat": 1}]}"#.into(), "неизвестное поле «wat»"),
         ];
         for (js, want) in cases {
+            let err = SceneDoc::from_json(&js).unwrap_err();
+            assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod wp10_tests {
+    use super::*;
+
+    #[test]
+    fn lattice_roundtrip_and_errors() {
+        let p = SceneParams::default();
+        let mut doc = SceneDoc::from_params(&p);
+        doc.objects.clear();
+        let l = Lattice::new([[0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.25]]).unwrap();
+        doc.objects.push(Object::sphere(V3::new(500.0, 30.0, 900.0), 10.0, Material::rock()).with_lattice(l));
+        let mut doc2 = doc.clone();
+        // деформированный бокс со скосом
+        let lb = Lattice::new([[1.0, 0.3, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).unwrap();
+        doc2.objects.push(Object::boxx(V3::new(460.0, 24.0, 880.0), V3::new(6.0, 6.0, 6.0), 0.0, Material::rock()).with_lattice(lb));
+        let js = doc2.to_json();
+        let back = SceneDoc::from_json(&js).expect("round-trip lattice");
+        assert_eq!(doc2, back);
+        assert!(js.contains("\"lattice\": [[0.5, 0, 0]"));
+        let bad: Vec<(String, &str)> = vec![
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [0,0,0], "r": 5, "lattice": [[0,0,0],[0,1,0],[0,0,1]]}]}"#.into(), "вырожденная"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [0,0,0], "r": 5, "lattice": [[1,0],[0,1]]}]}"#.into(), "строк"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [0,0,0], "r": 5, "lattice": [[1,0,0],[0,1,0],[0,0,1,2]]}]}"#.into(), "длина"),
+            (r#"{"version": 2, "objects": [{"kind": "sphere", "center": [0,0,0], "r": 5, "lattice": [[1,0,0],[0,"x",0],[0,0,1]]}]}"#.into(), "lattice[1][1]: ожидалось число"),
+            (r#"{"version": 2, "objects": [{"kind": "tree", "center": [0,0,0], "height": 20, "lattice": [[1,0,0],[0,1,0],[0,0,1]]}]}"#.into(), "неизвестное поле «lattice»"),
+        ];
+        for (js, want) in bad {
             let err = SceneDoc::from_json(&js).unwrap_err();
             assert!(err.contains(want), "ожидали «{want}» в ошибке: {err}");
         }
